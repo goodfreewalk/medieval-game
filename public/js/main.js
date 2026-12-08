@@ -239,9 +239,8 @@ function updateTurnInfo() {
 }
 
 // B8/B18: очередь ходов — узкая непрерывная полоска цветов игроков без надписей.
-// Порядок тот же, что считает getNextPlayer в logic.js:
-// места по возрастанию, устранённые пропускаются, цикл от текущего игрока.
-// Сегмент текущего хода светится подсветкой своего цвета.
+// Цвета закреплены за местами по возрастанию (1, 2, 3, 4) и не переставляются.
+// Текущий игрок только подсвечивается — подсветка «переходит» по полоске.
 function updateTurnQueue() {
   turnQueue.innerHTML = "";
 
@@ -258,12 +257,9 @@ function updateTurnQueue() {
     return;
   }
 
-  const start = ids.indexOf(state.currentPlayer);
-  const order = start === -1 ? ids : ids.slice(start).concat(ids.slice(0, start));
-
   turnQueue.setAttribute("aria-label", t("turnQueue"));
 
-  for (const id of order) {
+  for (const id of ids) {
     const seg = document.createElement("span");
     seg.className = "turnQueueSeg" + (id === state.currentPlayer ? " current" : "");
 
