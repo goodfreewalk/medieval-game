@@ -11,6 +11,7 @@ const MAX_RECONNECT_ATTEMPTS = 5;
 
 // Сессия игры для возврата после обрыва соединения (по вкладка жива)
 const GAME_SESSION_KEY = "gameSession";
+const SEAT_SESSION_KEY = "seatSession";
 
 export function saveGameSession(roomCode, playerId) {
   try {
@@ -26,6 +27,19 @@ export function saveGameSession(roomCode, playerId) {
 export function clearGameSession() {
   try {
     sessionStorage.removeItem(GAME_SESSION_KEY);
+    sessionStorage.removeItem(SEAT_SESSION_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function saveSeatSession(roomCode, playerId, seatToken) {
+  if (!roomCode || !Number.isInteger(playerId) || !seatToken) return;
+  try {
+    sessionStorage.setItem(
+      SEAT_SESSION_KEY,
+      JSON.stringify({ roomCode, playerId, seatToken })
+    );
   } catch {
     // ignore
   }
@@ -34,6 +48,17 @@ export function clearGameSession() {
 function getGameSession() {
   try {
     return JSON.parse(sessionStorage.getItem(GAME_SESSION_KEY));
+  } catch {
+    return null;
+  }
+}
+
+function getSeatToken(roomCode, playerId) {
+  try {
+    const session = JSON.parse(sessionStorage.getItem(SEAT_SESSION_KEY));
+    return session?.roomCode === roomCode && session?.playerId === playerId
+      ? session.seatToken
+      : null;
   } catch {
     return null;
   }
@@ -64,6 +89,7 @@ function connectToServer() {
         type: "rejoinRoom",
         roomCode: session.roomCode,
         playerId: session.playerId,
+        seatToken: getSeatToken(session.roomCode, session.playerId),
         build: BUILD
       });
     }
@@ -110,12 +136,19 @@ export function sendMessage(message) {
 }
 
 export function createRoom(name) {
-  sendMessage({ type: "createRoom", name });
+  sendMessage({ type: "createRoom", name, build: BUILD });
 }
 
 // preferredSeat — заявка на место (карточка сохранения, возврат владельца)
 export function joinRoom(code, name, preferredSeat = null) {
-  sendMessage({ type: "joinRoom", roomCode: code, name, preferredSeat });
+  sendMessage({
+    type: "joinRoom",
+    roomCode: code,
+    name,
+    preferredSeat,
+    seatToken: getSeatToken(code, preferredSeat),
+    build: BUILD
+  });
 }
 
 export function setReady(ready) {

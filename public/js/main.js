@@ -26,7 +26,9 @@ import { computeChecksum } from "./checksum.js";
 import { showScreen } from "./screens.js";
 import {
   initLobby,
+  applyLobbyLanguage,
   getMyPlayerId,
+  getMySeatToken,
   getRoomCode,
   upsertResumeCard,
   removeResumeCard,
@@ -527,6 +529,8 @@ function detectEliminations() {
 }
 
 function refreshGame() {
+  if (!state.map) return;
+
   updateTurnInfo();
   resourcesElement.style.display = getMyPlayerId() ? "" : "none";
   updateResources();
@@ -547,8 +551,10 @@ function refreshGame() {
 
 function applyLanguage() {
   langSelect.value = getLanguage();
+  document.documentElement.lang = getLanguage();
+  document.title = t("title");
+  applyLobbyLanguage();
 
-  document.getElementById("roomCodeInput").placeholder = t("roomCodePlaceholder");
   endTurnButton.textContent = t("endTurn");
   playAgainButton.textContent = t("playAgain");
   saveGameBtn.textContent = t("saveGame");
@@ -662,6 +668,7 @@ function leaveGame() {
 
   stopTurnTimer();
   hideInfo();
+  if (getRoomCode()) removeResumeCard(getRoomCode(), "active");
   clearGameSession();
   clearGuestRequests();
   clearDisconnectWait();
@@ -1499,7 +1506,10 @@ initLobby({
 
       if (getMyPlayerId()) {
         saveGameSession(getRoomCode(), getMyPlayerId());
-        upsertResumeCard(getRoomCode(), getMyPlayerId(), "active", { expiresAt: null });
+        upsertResumeCard(getRoomCode(), getMyPlayerId(), "active", {
+          seatToken: getMySeatToken(),
+          expiresAt: null
+        });
       }
       applyLanguage();
       return;
@@ -1525,7 +1535,10 @@ initLobby({
 
     if (getMyPlayerId()) {
       saveGameSession(getRoomCode(), getMyPlayerId());
-      upsertResumeCard(getRoomCode(), getMyPlayerId(), "active", { expiresAt: null });
+      upsertResumeCard(getRoomCode(), getMyPlayerId(), "active", {
+        seatToken: getMySeatToken(),
+        expiresAt: null
+      });
     }
 
     if (isMyTurn()) {
@@ -1536,6 +1549,8 @@ initLobby({
     }
   }
 });
+
+applyLanguage();
 
 // Кнопка сохранения скрыта до старта игры
 saveGameBtn.style.display = "none";

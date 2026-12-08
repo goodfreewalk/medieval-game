@@ -119,10 +119,8 @@ export function initGame(canvas, ctx, options = {}) {
   state.reachableTiles = new Map();
   state.attackableTiles = new Map();
 
-  // Симметрия первого хода: все получают доход до старта
-  for (const id of seats) {
-    collectIncome(id);
-  }
+  // Первый игрок получает доход при инициализации, остальные — в начале своего хода
+  collectIncome(state.currentPlayer);
 }
 
 export function getTerrainAt(x, y) {
@@ -154,6 +152,7 @@ export function captureTile(unit) {
 function getOwnedTerritories(owner) {
   let castles = 0;
   let villages = 0;
+  if (!state.map) return { castles, villages };
   const size = state.map.length;
 
   for (let y = 0; y < size; y++) {

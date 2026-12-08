@@ -1,4 +1,10 @@
-import { onNetworkMessage, sendMessage, saveGameSession } from "./network.js";
+import {
+  onNetworkMessage,
+  sendMessage,
+  saveGameSession,
+  saveSeatSession,
+  clearGameSession
+} from "./network.js";
 import { t } from "./i18n.js";
 import { MAPS, getMapById } from "./maps.js";
 import { BUILD } from "./build.js";
@@ -10,6 +16,7 @@ let myPlayerId = null;
 let myRoomCode = null;
 let myGuestId = null;
 let mySpectatorId = null;
+let mySeatToken = null;
 let isHost = false;
 let resumeLobby = false;
 let myReady = false;
@@ -168,6 +175,7 @@ function renderResumeCards() {
             preferredSeat: card.playerId,
             resumeSaved: card.type === "saved",
             joinAsSpectator: !!card.spectator,
+            seatToken: card.type === "active" ? card.seatToken || null : null,
             name,
             build: BUILD
           });
@@ -309,7 +317,7 @@ function appendColorControl(li, seatId, update, editable) {
 function renderLobby() {
   const update = lastUpdate || {};
 
-  el("roomCodeDisplay").textContent = `${t("roomCode")}: ${myRoomCode || ""}`;
+  el("roomCodeDisplay").textContent = `${t("roomLabel")}: ${myRoomCode || ""}`;
 
   const mapDef = getMapById(update.mapId || "classic");
   const maxSeats = Math.min(4, mapDef.players[mapDef.players.length - 1]);
@@ -547,6 +555,8 @@ function handleMessage(message) {
     myPlayerId = message.playerId;
     myGuestId = null;
     mySpectatorId = null;
+    mySeatToken = message.seatToken || null;
+    saveSeatSession(myRoomCode, myPlayerId, mySeatToken);
     isHost = true;
     resumeLobby = false;
     myReady = false;
@@ -559,6 +569,8 @@ function handleMessage(message) {
     myPlayerId = message.playerId;
     myGuestId = message.guestId || null;
     mySpectatorId = message.spectatorId || null;
+    mySeatToken = message.seatToken || null;
+    saveSeatSession(myRoomCode, myPlayerId, mySeatToken);
     isHost = message.playerId === 1;
     resumeLobby = !!message.resumeLobby;
     myReady = !!message.resumeLobby;
@@ -571,6 +583,8 @@ function handleMessage(message) {
     myPlayerId = message.playerId;
     myGuestId = null;
     mySpectatorId = null;
+    mySeatToken = message.seatToken || null;
+    saveSeatSession(myRoomCode, myPlayerId, mySeatToken);
     isHost = message.playerId === 1;
     resumeLobby = false;
     myReady = true;
@@ -580,7 +594,10 @@ function handleMessage(message) {
   if (message.type === "roomMigrated") {
     moveResumeCard(message.previousCode, message.roomCode);
     myRoomCode = message.roomCode;
-    if (myPlayerId) saveGameSession(myRoomCode, myPlayerId);
+    if (myPlayerId) {
+      saveSeatSession(myRoomCode, myPlayerId, mySeatToken);
+      saveGameSession(myRoomCode, myPlayerId);
+    }
     return;
   }
 
@@ -616,6 +633,11 @@ function handleMessage(message) {
   }
 
   if (message.type === "error") {
+    if (message.code === "rejoinUnauthorized") {
+      if (message.roomCode) removeResumeCard(message.roomCode, "active");
+      clearGameSession();
+      mySeatToken = null;
+    }
     if (
       (message.code === "roomNotFound" || message.code === "resumeNotOpened" ||
         message.code === "spectatorsFull") && message.roomCode
@@ -639,6 +661,28 @@ function handleMessage(message) {
   }
 }
 
+export function applyLobbyLanguage() {
+  el("menuTitle").textContent = t("menuTitle");
+  el("nickname").placeholder = t("nickname");
+  el("createRoomBtn").textContent = t("createRoom");
+  el("joinRoomBtn").textContent = t("join");
+  el("roomCodeInput").placeholder = t("roomCodePlaceholder");
+  el("lobbyTitle").textContent = t("lobbyTitle");
+  el("playersLabel").textContent = t("playersLabel");
+  el("mapLabel").textContent = t("mapLabel");
+  el("startBtn").textContent = t("startGame");
+  el("leaveRoomBtn").textContent = t("leaveRoom");
+
+  const mapSelect = el("mapSelect");
+  for (const option of mapSelect.options) {
+    const map = MAPS.find(item => item.id === option.value);
+    if (map) option.textContent = `${t(map.nameKey)} (${map.rows.length}×${map.rows.length})`;
+  }
+
+  renderResumeCards();
+  if (!el("lobbyScreen").classList.contains("hidden")) renderLobby();
+}
+
 function showLobby() {
   el("menuScreen").classList.add("hidden");
   el("lobbyScreen").classList.remove("hidden");
@@ -652,6 +696,8 @@ function backToMenu(text) {
   myRoomCode = null;
   myGuestId = null;
   mySpectatorId = null;
+  mySeatToken = null;
+  clearGameSession();
   isHost = false;
   resumeLobby = false;
   lastUpdate = null;
@@ -730,10 +776,19 @@ export function restorePlayerIdentity(roomCode, playerId) {
   isHost = playerId === 1;
   resumeLobby = false;
   myReady = true;
+  saveGameSession(roomCode, playerId);
+  upsertResumeCard(roomCode, playerId, "active", {
+    seatToken: mySeatToken,
+    expiresAt: null
+  });
 }
 
 export function getMyPlayerId() {
   return myPlayerId;
+}
+
+export function getMySeatToken() {
+  return mySeatToken;
 }
 
 export function getRoomCode() {
