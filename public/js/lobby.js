@@ -139,6 +139,8 @@ function renderResumeCards() {
 
       const btn = document.createElement("button");
       btn.className = "resumeCardButton";
+      btn.dataset.type = type;
+      btn.dataset.code = card.code;
       const label = document.createElement("span");
       const labelKey = type === "active"
         ? card.spectator ? "resumeSpectatorCard" : "resumeActiveCard"
@@ -628,7 +630,7 @@ function handleMessage(message) {
   }
 
   if (message.type === "roomClosed") {
-    backToMenu(message.code === "hostLeft" ? t("hostLeftRoom") : t("roomClosed"));
+    backToMenu(message.code === "hostLeft" ? t("hostLeft") : t("roomClosed"));
     return;
   }
 

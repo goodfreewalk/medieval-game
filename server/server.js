@@ -37,15 +37,17 @@ const SAVE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_SAVES = 64;
 fs.mkdirSync(SAVES_DIR, { recursive: true });
 
-const AUTO_TURN_DELAY_MS = 4000;
-const BOT_FIRST_STEP_MS = 900;
-const BOT_STEP_DELAY_MS = 500;
+// Тайминги можно укоротить переменными окружения — это нужно E2E-тестам,
+// чтобы не ждать 30 секунд на сценариях потери игрока. В проде значения прежние.
+const AUTO_TURN_DELAY_MS = Number(process.env.AUTO_TURN_DELAY_MS) || 4000;
+const BOT_FIRST_STEP_MS = Number(process.env.BOT_FIRST_STEP_MS) || 900;
+const BOT_STEP_DELAY_MS = Number(process.env.BOT_STEP_DELAY_MS) || 500;
 const BOT_MAX_STEPS = 40;
-const RECONNECT_GRACE_MS = 30000;
-const TURN_TIME_MS = 60000;
-const MESSAGE_RATE_LIMIT = 120;
+const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 30000;
+const TURN_TIME_MS = Number(process.env.TURN_TIME_MS) || 60000;
+const MESSAGE_RATE_LIMIT = Number(process.env.MESSAGE_RATE_LIMIT) || 120;
 const MESSAGE_RATE_WINDOW_MS = 10000;
-const ENTRY_RATE_LIMIT = 30;
+const ENTRY_RATE_LIMIT = Number(process.env.ENTRY_RATE_LIMIT) || 30;
 const ENTRY_RATE_WINDOW_MS = 60000;
 const ENTRY_MESSAGE_TYPES = new Set(["createRoom", "joinRoom", "resumeGame", "rejoinRoom"]);
 const entryRateByIp = new Map();

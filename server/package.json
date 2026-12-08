@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test test/smoke.test.mjs",
+    "test:e2e": "node --test --test-concurrency=1 test/e2e/game.e2e.mjs",
     "start": "node server.js"
   },
   "keywords": [],
@@ -14,5 +15,8 @@
   "dependencies": {
     "express": "^5.2.1",
     "ws": "^8.21.3"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.2"
   }
 }
