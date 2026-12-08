@@ -157,6 +157,12 @@ console.log("WebSocket готов");
 const rooms = new Map();
 const roomAliases = new Map();
 
+// Health-check для портала выбора игр.
+app.get("/health", (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ ok: true, game: "v1", build: BUILD, rooms: rooms.size });
+});
+
 // ---------- Сохранения ----------
 
 function savePath(code) {

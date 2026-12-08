@@ -1,8 +1,9 @@
 import { BUILD } from "./build.js";
 
-// Адрес сервера: тот же, с которого открыта страница
+// Адрес сервера: тот же хост + базовый путь страницы (/v1/ или /).
 const protocol = location.protocol === "https:" ? "wss:" : "ws:";
-const SERVER_URL = `${protocol}//${location.host}`;
+const basePath = new URL(".", document.baseURI).pathname;
+const SERVER_URL = `${protocol}//${location.host}${basePath}`;
 
 let socket = null;
 const messageHandlers = [];
