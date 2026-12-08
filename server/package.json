@@ -5,8 +5,8 @@
   "main": "server/server.js",
   "type": "module",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "start": "node server/server.js"
+    "test": "node --test test/smoke.test.mjs",
+    "start": "node server.js"
   },
   "keywords": [],
   "author": "",

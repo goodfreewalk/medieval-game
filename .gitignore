@@ -9,3 +9,7 @@ desktop.ini
 .qwen/
 .playwright-mcp/
 notes/
+# служебные файлы генерации графики (tools/gen-sprite.mjs, tools/gen-tile.mjs)
+.gen-cache/
+.dev-saves/
+public/assets/**/*_preview.png
