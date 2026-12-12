@@ -30,6 +30,7 @@ import {
   applyLobbyLanguage,
   getMyPlayerId,
   getMySeatToken,
+  getMyHostId,
   getRoomCode,
   upsertResumeCard,
   removeResumeCard,
@@ -169,9 +170,10 @@ function addGuestRequest(message) {
   card.className = "guestRequestCard";
 
   const title = document.createElement("div");
-  title.textContent =
-    `${t("guestRequestTitle")}: ${message.name} → ` +
-    `${t("seatLabel")} ${message.seatId}`;
+  title.textContent = message.spectator
+    ? `${t("guestSpectatorRequest")}: ${message.name}`
+    : `${t("guestRequestTitle")}: ${message.name} → ` +
+      `${t("seatLabel")} ${message.seatId}`;
   card.appendChild(title);
 
   const row = document.createElement("div");
@@ -215,6 +217,48 @@ function removeGuestRequest(guestId) {
 function clearGuestRequests() {
   guestRequests.innerHTML = "";
   pendingGuestRequests.clear();
+  for (const card of pendingHostPrompts.values()) card.remove();
+  pendingHostPrompts.clear();
+}
+
+const pendingHostPrompts = new Map();
+
+function addHostPrompt(key, titleText, actions, noteText = "") {
+  if (pendingHostPrompts.has(key)) return;
+  const card = document.createElement("div");
+  card.className = "guestRequestCard";
+  const title = document.createElement("div");
+  title.textContent = titleText;
+  card.appendChild(title);
+
+  if (noteText) {
+    const note = document.createElement("div");
+    note.textContent = noteText;
+    card.appendChild(note);
+  }
+
+  const row = document.createElement("div");
+  row.className = "guestRequestRow";
+  for (const action of actions) {
+    const button = document.createElement("button");
+    button.textContent = action.label;
+    button.addEventListener("click", () => {
+      action.run();
+      removeHostPrompt(key);
+    });
+    row.appendChild(button);
+  }
+  card.appendChild(row);
+  guestRequests.appendChild(card);
+  pendingHostPrompts.set(key, card);
+}
+
+function removeHostPrompt(key) {
+  const card = pendingHostPrompts.get(key);
+  if (card) {
+    card.remove();
+    pendingHostPrompts.delete(key);
+  }
 }
 
 // --- Обновление интерфейса ---
@@ -584,8 +628,10 @@ function refreshGame() {
   updateResources();
   updateRecruitPanel();
 
+  const myId = getMyPlayerId();
   saveGameBtn.style.display =
-    getMyPlayerId() === 1 && state.seatKinds[1] === "human" &&
+    myId !== null && myId === getMyHostId() &&
+    state.seatKinds[myId] === "human" &&
     state.map && !state.gameOver ? "" : "none";
 
   if (state.map && !state.gameOver &&
@@ -686,7 +732,11 @@ function handleConnectionLost() {
     return;
   }
 
-  upsertResumeCard(getRoomCode(), getMyPlayerId(), "active");
+  upsertResumeCard(getRoomCode(), getMyPlayerId(), "active", {
+    seatToken: getMySeatToken(),
+    returnUntil: Date.now() + 60000,
+    expiresAt: Date.now() + 60000
+  });
   showGameOver(t("connectionLost"));
 }
 
@@ -712,12 +762,21 @@ function leaveGame() {
   leaveGameBtn.classList.remove("danger");
   leaveGameBtn.textContent = t("leaveGame");
 
+  const code = getRoomCode();
+  const myId = getMyPlayerId();
+  if (code && myId) {
+    // Мягкий выход: карточка возврата живёт, пока место существует.
+    upsertResumeCard(code, myId, "active", {
+      seatToken: getMySeatToken(),
+      returnUntil: Date.now() + 10000,
+      expiresAt: Date.now() + 10000
+    });
+  }
+
   sendMessage({ type: "leaveRoom" });
 
   stopTurnTimer();
   hideInfo();
-  if (getRoomCode()) removeResumeCard(getRoomCode(), "active");
-  clearGameSession();
   clearGuestRequests();
   clearDisconnectWait();
   setStickyStatus("");
@@ -1350,7 +1409,8 @@ endTurnButton.addEventListener("click", () => {
 });
 
 saveGameBtn.addEventListener("click", () => {
-  if (getMyPlayerId() !== 1 || !state.map || state.gameOver) {
+  const myId = getMyPlayerId();
+  if (myId === null || myId !== getMyHostId() || !state.map || state.gameOver) {
     return;
   }
 
@@ -1426,6 +1486,69 @@ onNetworkMessage((message) => {
   } else if (message.type === "opponentReconnected") {
     clearDisconnectWait(message.playerId);
     setNetStatus("");
+  } else if (message.type === "hostChanged") {
+    clearDisconnectWait(message.previousHostId);
+    if (Array.isArray(message.seats)) {
+      state.seatKinds = {};
+      for (const seat of message.seats) state.seatKinds[seat.id] = seat.kind || "human";
+    }
+    const notice = t("hostChangedNotice").replace("{player}", message.hostId);
+    setStickyStatus(notice);
+    setNetStatus(notice);
+    setTimeout(() => {
+      if (stickyStatus === notice) setStickyStatus("");
+    }, 8000);
+    refreshGame();
+  } else if (message.type === "seatPassivated") {
+    clearDisconnectWait(message.playerId);
+    if (Array.isArray(message.seats)) {
+      state.seatKinds = {};
+      for (const seat of message.seats) state.seatKinds[seat.id] = seat.kind || "human";
+    }
+    setNetStatus(t("seatPassivatedNotice").replace("{player}", message.playerId));
+    refreshGame();
+  } else if (message.type === "seatDecisionRequest") {
+    addHostPrompt(
+      `seat:${message.playerId}`,
+      t("seatDecisionTitle").replace("{player}", message.playerId),
+      [
+        { label: t("seatDecisionPassive"), run: () => sendMessage({ type: "seatDecision", playerId: message.playerId, choice: "passive" }) },
+        { label: t("seatDecisionBot"), run: () => sendMessage({ type: "seatDecision", playerId: message.playerId, choice: "bot" }) },
+        { label: t("seatDecisionRemove"), run: () => sendMessage({ type: "seatDecision", playerId: message.playerId, choice: "remove" }) }
+      ]
+    );
+  } else if (message.type === "seatDecisionResolved") {
+    removeHostPrompt(`seat:${message.playerId}`);
+  } else if (message.type === "returnRequest") {
+    addHostPrompt(
+      `return:${message.playerId}`,
+      t("returnRequestTitle").replace("{player}", message.playerId),
+      [
+        { label: t("returnApprove"), run: () => sendMessage({ type: "approveReturn", playerId: message.playerId }) },
+        { label: t("returnDeny"), run: () => sendMessage({ type: "denyReturn", playerId: message.playerId }) }
+      ],
+      t("returnAttemptsLeft").replace("{count}", message.attemptsLeft)
+    );
+  } else if (message.type === "returnRequestResolved") {
+    removeHostPrompt(`return:${message.playerId}`);
+  } else if (message.type === "returnPending") {
+    setNetStatus(t("returnPendingHost").replace("{seconds}", Math.ceil((message.deadline - Date.now()) / 1000)));
+  } else if (message.type === "returnDenied") {
+    setNetStatus(
+      message.blocked
+        ? t("returnBlockedNotice")
+        : t("returnDeniedNotice").replace("{count}", message.attemptsLeft)
+    );
+  } else if (message.type === "leaveAccepted") {
+    const code = message.roomCode || getRoomCode();
+    const playerId = message.playerId || getMyPlayerId();
+    if (code && playerId) {
+      upsertResumeCard(code, playerId, "active", {
+        seatToken: getMySeatToken(),
+        returnUntil: message.returnUntil,
+        expiresAt: message.returnUntil
+      });
+    }
   } else if (message.type === "playerReplaced") {
     clearDisconnectWait(message.playerId);
     if (Array.isArray(message.seats)) {
@@ -1469,8 +1592,12 @@ onNetworkMessage((message) => {
       }
     }
   } else if (message.type === "saveOk" || message.type === "saveAvailable") {
-    upsertResumeCard(getRoomCode(), getMyPlayerId(), "saved", {
+    const saveCode = message.roomCode || getRoomCode();
+    const savePlayerId = message.playerId || getMyPlayerId();
+    upsertResumeCard(saveCode, savePlayerId, "saved", {
       token: message.token || null,
+      playerToken: message.playerToken || null,
+      hostId: message.hostId || null,
       savedAt: message.savedAt,
       mapId: message.mapId,
       turn: message.turn,

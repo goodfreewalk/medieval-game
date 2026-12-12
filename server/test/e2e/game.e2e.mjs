@@ -48,6 +48,7 @@ async function runServer() {
       PORT: String(port),
       SAVES_DIR: savesDir,
       RECONNECT_GRACE_MS: String(GRACE_MS),
+      VOLUNTARY_GRACE_MS: "3000",
       AUTO_TURN_DELAY_MS: "400",
       BOT_FIRST_STEP_MS: "150",
       BOT_STEP_DELAY_MS: "150",
@@ -318,13 +319,139 @@ test("закрытая вкладка возвращается по карточ
   }
 });
 
+test("добровольный выход: возврат по карточке в течение грейса", { timeout: 90000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+
+  try {
+    await leaveGame(guest.page);
+    const card = await guest.page.evaluate(code => {
+      const cards = JSON.parse(localStorage.getItem("resumeCards") || "{}");
+      return cards[`active:${code}`] || null;
+    }, code);
+    assert.ok(card && card.returnUntil, "карточка возврата должна сохраниться");
+
+    await clickResumeCard(guest.page, code, "active");
+    await waitGame(guest.page);
+
+    const session = await guest.page.evaluate(() =>
+      JSON.parse(sessionStorage.getItem("gameSession") || "{}")
+    );
+    assert.equal(session.playerId, 2);
+    await assertNoPageErrors([host, guest]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
+test("возврат после грейса: запрос хозяину и одобрение", { timeout: 90000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+
+  try {
+    await guest.page.close();
+    await host.page.waitForFunction(
+      () => /пассив/i.test(document.getElementById("netStatus").textContent),
+      null,
+      { timeout: 8000 }
+    );
+
+    const guestPage = await openPage(guest.context);
+    await guestPage.page.fill("#nickname", "Гость");
+    await clickResumeCard(guestPage.page, code, "active");
+    await guestPage.page.waitForFunction(
+      () => /хозяин/i.test(document.getElementById("menuStatus").textContent),
+      null,
+      { timeout: 8000 }
+    );
+
+    const approve = host.page.locator("#guestRequests button", { hasText: "Разрешить" }).first();
+    await approve.waitFor({ state: "visible", timeout: 5000 });
+    await approve.click();
+
+    await waitGame(guestPage.page);
+    await assertNoPageErrors([
+      host,
+      { page: guestPage.page, errors: guestPage.errors }
+    ]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
+test("два отказа в возврате блокируют игрока", { timeout: 90000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+
+  try {
+    await guest.page.close();
+    await host.page.waitForFunction(
+      () => /пассив/i.test(document.getElementById("netStatus").textContent),
+      null,
+      { timeout: 8000 }
+    );
+
+    const guestPage = await openPage(guest.context);
+    await guestPage.page.fill("#nickname", "Гость");
+
+    await clickResumeCard(guestPage.page, code, "active");
+    await host.page.locator("#guestRequests button", { hasText: "Отклонить" })
+      .first().waitFor({ state: "visible", timeout: 5000 });
+    await host.page.locator("#guestRequests button", { hasText: "Отклонить" }).first().click();
+    await guestPage.page.waitForFunction(
+      () => /отклон/i.test(document.getElementById("menuStatus").textContent),
+      null,
+      { timeout: 8000 }
+    );
+
+    await clickResumeCard(guestPage.page, code, "active");
+    await host.page.locator("#guestRequests button", { hasText: "Отклонить" })
+      .first().waitFor({ state: "visible", timeout: 5000 });
+    await host.page.locator("#guestRequests button", { hasText: "Отклонить" }).first().click();
+    await guestPage.page.waitForFunction(
+      () => /заблок/i.test(document.getElementById("menuStatus").textContent),
+      null,
+      { timeout: 8000 }
+    );
+
+    await assertNoPageErrors([
+      host,
+      { page: guestPage.page, errors: guestPage.errors }
+    ]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
+test("хозяин может убрать невернувшегося игрока", { timeout: 90000 }, async () => {
+  const { host, guest } = await startTwoPlayerGame();
+
+  try {
+    await guest.page.close();
+    await host.page.waitForFunction(
+      () => /пассив/i.test(document.getElementById("netStatus").textContent),
+      null,
+      { timeout: 8000 }
+    );
+    const remove = host.page.locator("#guestRequests button", { hasText: "Убрать" }).first();
+    await remove.waitFor({ state: "visible", timeout: 5000 });
+    await remove.click();
+
+    await host.page.waitForFunction(() => {
+      const over = !document.getElementById("gameOverOverlay").classList.contains("hidden");
+      const oneSeat = document.querySelectorAll("#turnQueue .turnQueueSeg").length === 1;
+      return over || oneSeat;
+    }, null, { timeout: 8000 });
+    await assertNoPageErrors([host]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
 test("чужой не может занять место без seatToken", { timeout: 90000 }, async () => {
   const { host, guest, code } = await startTwoPlayerGame();
 
   try {
     await guest.page.close();
     await host.page.waitForFunction(
-      () => document.getElementById("netStatus").textContent.includes("бот"),
+      () => /пассив/i.test(document.getElementById("netStatus").textContent),
       null,
       { timeout: 8000 }
     );
@@ -373,6 +500,82 @@ test("сохранённая игра возобновляется хостом"
   }
 });
 
+test("сохранённое место занимается по личному токену", { timeout: 120000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+
+  try {
+    await saveGame(host.page, code);
+    await host.page.close();
+    await guest.page.close();
+
+    const hostPage = await openPage(host.context);
+    await hostPage.page.fill("#nickname", "Хост");
+    await clickResumeCard(hostPage.page, code);
+    await waitLobby(hostPage.page);
+
+    const guestPage = await openPage(guest.context);
+    await guestPage.page.fill("#nickname", "Гость");
+    await clickResumeCard(guestPage.page, code);
+    await waitLobby(guestPage.page);
+
+    await hostPage.page.click("#startBtn");
+    await Promise.all([waitGame(hostPage.page), waitGame(guestPage.page)]);
+
+    const resumeSession = await guestPage.page.evaluate(() =>
+      JSON.parse(sessionStorage.getItem("gameSession") || "{}")
+    );
+    assert.equal(resumeSession.playerId, 2);
+    await assertNoPageErrors([
+      { page: hostPage.page, errors: hostPage.errors },
+      { page: guestPage.page, errors: guestPage.errors }
+    ]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
+test("старое сохранение без личных токенов загружается хостом", { timeout: 120000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+
+  try {
+    await saveGame(host.page, code);
+    await guest.page.close();
+    await host.page.close();
+
+    const file = path.join(savesDir, `${code}.json`);
+    const data = JSON.parse(await fs.readFile(file, "utf8"));
+    delete data.tokens;
+    delete data.hostId;
+    await fs.writeFile(file, JSON.stringify(data));
+
+    const hostPage = await openPage(host.context);
+    await hostPage.page.fill("#nickname", "Хост");
+    await clickResumeCard(hostPage.page, code);
+    await waitLobby(hostPage.page);
+
+    // Старое место без токена хозяин открывает вручную.
+    const seat2 = hostPage.page.locator("#playerList li")
+      .filter({ hasText: "Место 2" })
+      .locator("select");
+    await seat2.selectOption("passive");
+
+    const guestPage = await openPage(guest.context);
+    await guestPage.page.fill("#nickname", "Гость");
+    await clickResumeCard(guestPage.page, code);
+    await waitLobby(guestPage.page);
+
+    await hostPage.page.click("#startBtn");
+    await Promise.all([waitGame(hostPage.page), waitGame(guestPage.page)]);
+
+    await assertNoPageErrors([
+      { page: hostPage.page, errors: hostPage.errors },
+      { page: guestPage.page, errors: guestPage.errors }
+    ]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
 test("сохранённая игра переживает перезапуск сервера", { timeout: 120000 }, async () => {
   const { host, guest, code } = await startTwoPlayerGame();
 
@@ -397,13 +600,13 @@ test("сохранённая игра переживает перезапуск 
   }
 });
 
-test("потеря второго игрока заменяется ботом", { timeout: 90000 }, async () => {
+test("потеря второго игрока: пассив, затем выбор хозяина", { timeout: 90000 }, async () => {
   const { host, guest } = await startTwoPlayerGame();
 
   try {
     await guest.page.close();
     await host.page.waitForFunction(
-      () => document.getElementById("netStatus").textContent.includes("бот"),
+      () => /пассив/i.test(document.getElementById("netStatus").textContent),
       null,
       { timeout: 8000 }
     );
@@ -411,6 +614,15 @@ test("потеря второго игрока заменяется ботом",
       await host.page.isVisible("#gameScreen"),
       true,
       "хост должен остаться в игре"
+    );
+
+    const botButton = host.page.locator("#guestRequests button", { hasText: "бота" }).first();
+    await botButton.waitFor({ state: "visible", timeout: 5000 });
+    await botButton.click();
+    await host.page.waitForFunction(
+      () => document.getElementById("netStatus").textContent.includes("бот"),
+      null,
+      { timeout: 8000 }
     );
     await assertNoPageErrors([host]);
   } finally {
@@ -424,7 +636,7 @@ test("потеря хоста: комната переезжает, гость �
   try {
     await host.page.close();
     await guest.page.waitForFunction(
-      () => document.getElementById("netStatus").textContent.includes("бот"),
+      () => /Новый хозяин/i.test(document.getElementById("netStatus").textContent),
       null,
       { timeout: 10000 }
     );
@@ -434,9 +646,48 @@ test("потеря хоста: комната переезжает, гость �
     }, code, { timeout: 8000 });
 
     assert.equal(await guest.page.isVisible("#gameScreen"), true);
+    const newCode = await guest.page.evaluate(() =>
+      JSON.parse(sessionStorage.getItem("gameSession") || "{}").roomCode
+    );
+    await guest.page.waitForFunction(
+      () => getComputedStyle(document.getElementById("saveGameBtn")).display !== "none",
+      null,
+      { timeout: 8000 }
+    );
+    await guest.page.click("#saveGameBtn");
+    await guest.page.waitForFunction(code => {
+      const cards = JSON.parse(localStorage.getItem("resumeCards") || "{}");
+      return Object.values(cards).some(card => card.type === "saved" && card.code === code);
+    }, newCode, { timeout: 8000 });
+
+    // Новый хозяин может загрузить сохранение под новым кодом.
+    await leaveGame(guest.page);
+    await clickResumeCard(guest.page, newCode);
+    await waitLobby(guest.page);
+    await guest.page.click("#startBtn");
+    await waitGame(guest.page);
     await assertNoPageErrors([guest]);
   } finally {
     await closePlayers(host, guest);
+  }
+});
+
+test("наблюдатель входит в идущую игру только с разрешения хозяина", { timeout: 90000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+  const spectator = await openPlayer("Наблюдатель");
+
+  try {
+    await spectator.page.fill("#roomCodeInput", code);
+    await spectator.page.click("#joinRoomBtn");
+
+    const accept = host.page.locator("#guestRequests button", { hasText: "Принять" }).first();
+    await accept.waitFor({ state: "visible", timeout: 8000 });
+    await accept.click();
+    await waitGame(spectator.page);
+
+    await assertNoPageErrors([host, guest, spectator]);
+  } finally {
+    await closePlayers(host, guest, spectator);
   }
 });
 

@@ -43,7 +43,11 @@ const AUTO_TURN_DELAY_MS = Number(process.env.AUTO_TURN_DELAY_MS) || 4000;
 const BOT_FIRST_STEP_MS = Number(process.env.BOT_FIRST_STEP_MS) || 900;
 const BOT_STEP_DELAY_MS = Number(process.env.BOT_STEP_DELAY_MS) || 500;
 const BOT_MAX_STEPS = 40;
-const RECONNECT_GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 30000;
+// Добровольный выход — 10 с, потеря сети — 60 с.
+const VOLUNTARY_GRACE_MS = Number(process.env.VOLUNTARY_GRACE_MS) || 10000;
+const NETWORK_GRACE_MS = Number(process.env.NETWORK_GRACE_MS || process.env.RECONNECT_GRACE_MS) || 60000;
+const RETURN_REQUEST_MS = Number(process.env.RETURN_REQUEST_MS) || 20000;
+const MAX_RETURN_ATTEMPTS = 2;
 const TURN_TIME_MS = Number(process.env.TURN_TIME_MS) || 60000;
 const MESSAGE_RATE_LIMIT = Number(process.env.MESSAGE_RATE_LIMIT) || 120;
 const MESSAGE_RATE_WINDOW_MS = 10000;
@@ -75,13 +79,16 @@ function issueSeatToken(room, playerId) {
   return token;
 }
 
-function isSeatTokenValid(room, playerId, token) {
-  const expected = room.seatTokens?.[playerId];
+function tokensEqual(expected, token) {
   if (!expected || typeof token !== "string") return false;
   const expectedBytes = Buffer.from(expected);
   const tokenBytes = Buffer.from(token);
   return expectedBytes.length === tokenBytes.length &&
     crypto.timingSafeEqual(expectedBytes, tokenBytes);
+}
+
+function isSeatTokenValid(room, playerId, token) {
+  return tokensEqual(room.seatTokens?.[playerId], token);
 }
 
 function consumeMessageRate(ws) {
@@ -480,6 +487,11 @@ function closeRoom(room, code = room.code, notify = true) {
   }
   rooms.delete(code);
   room.seatTokens = {};
+  for (const pending of Object.values(room.returnPending || {})) {
+    clearTimeout(pending.timer);
+  }
+  room.returnPending = {};
+  room.returnBlocked?.clear();
   for (const [alias] of roomAliases) {
     if (resolveRoomCode(alias) === code) roomAliases.delete(alias);
   }
@@ -553,6 +565,7 @@ function sendRoomUpdate(room) {
 
   broadcastToRoom(room, {
     type: "roomUpdate",
+    hostId: room.hostId || 1,
     mapId: room.mapId,
     resumeLobby: !!room.resumeLobby,
     seatDraft: room.seatDraft || null,
@@ -748,8 +761,10 @@ function restorePlayerState(room, slot) {
 
 function substituteSeatWithBot(room, code, playerId) {
   const slot = room.players.find(p => p.id === playerId);
-  const seat = (room.seats || []).find(s => s.id === playerId && s.kind === "human");
-  if (!slot || !seat) return;
+  const seat = (room.seats || []).find(s =>
+    s.id === playerId && (s.kind === "human" || s.kind === "passive")
+  );
+  if (!slot || !seat || playerId === room.hostId) return;
 
   clearTimeout(slot.disconnectTimer);
   if (room.turn === playerId) clearTimeout(room.autoTimer);
@@ -768,7 +783,7 @@ function substituteSeatWithBot(room, code, playerId) {
     return;
   }
 
-  if (playerId === 1) code = migrateRoom(room, code);
+  if (playerId === room.hostId) code = migrateRoom(room, code);
   broadcastToRoom(room, {
     type: "playerReplaced",
     playerId,
@@ -786,13 +801,124 @@ function expireDisconnect(room, code, playerId) {
   substituteSeatWithBot(room, code, playerId);
 }
 
+// Начать грейс возврата: игрок ещё может вернуться на своё место.
+function beginSeatGrace(room, playerId, kind) {
+  const slot = room.players.find(p => p.id === playerId);
+  if (!slot) return null;
+
+  const grace = kind === "voluntary" ? VOLUNTARY_GRACE_MS : NETWORK_GRACE_MS;
+  slot.disconnected = true;
+  slot.hasState = false;
+  slot.disconnectKind = kind;
+  slot.returnDeadline = Date.now() + grace;
+  room.returnAttempts[playerId] = 0;
+  room.returnBlocked.delete(playerId);
+
+  if (room.turn === playerId && room.turnDeadline) {
+    room.turnRemaining = Math.max(0, room.turnDeadline - Date.now());
+    room.turnDeadline = null;
+    clearTimeout(room.autoTimer);
+    room.autoTimer = null;
+  }
+
+  clearTimeout(slot.disconnectTimer);
+  slot.disconnectTimer = setTimeout(
+    () => expireSeatGrace(room, playerId),
+    grace
+  );
+
+  broadcastToRoom(room, {
+    type: "opponentDisconnected",
+    playerId,
+    name: slot.name,
+    kind,
+    returnUntil: slot.returnDeadline,
+    graceMs: grace,
+    waitUntil: slot.returnDeadline
+  });
+  return slot.returnDeadline;
+}
+
+// Грейс истёк: место становится пассивным, хозяин выбирает дальнейшую судьбу.
+function expireSeatGrace(room, playerId) {
+  const slot = room.players.find(p => p.id === playerId);
+  if (!slot || !slot.disconnected) return;
+  slot.disconnectTimer = null;
+
+  if (playerId === room.hostId) {
+    handleHostLoss(room);
+    return;
+  }
+
+  const seat = (room.seats || []).find(s => s.id === playerId);
+  if (!seat) return;
+
+  seat.kind = "passive";
+  seat.personality = null;
+  seat.substitute = false;
+  if (room.mirror) {
+    loadMirror(room);
+    state.seatKinds[playerId] = "passive";
+    saveMirror(room);
+  }
+
+  const host = room.players.find(p => p.id === room.hostId);
+  broadcastToRoom(room, {
+    type: "seatPassivated",
+    playerId,
+    name: slot.name,
+    seats: room.seats.slice(),
+    returnDeadline: slot.returnDeadline
+  });
+  sendTo(host && host.ws, {
+    type: "seatDecisionRequest",
+    playerId,
+    name: slot.name,
+    options: ["passive", "bot", "remove"]
+  });
+
+  sendTurnChecksum(room);
+  armTurnDriver(room);
+  console.log(`Место ${playerId} в комнате ${room.code} переведено на пассив`);
+}
+
 function returnPlayer(room, ws, playerId, name, requestedCode, seatToken) {
   const seat = (room.seats || []).find(s => s.id === playerId);
   let slot = room.players.find(p => p.id === playerId);
-  const disconnected = slot && slot.disconnected && seat?.kind === "human";
-  const substituted = !slot && seat?.kind === "bot" && seat.substitute;
-  if (!disconnected && !substituted) return false;
+  const graceReturn = slot && slot.disconnected && seat?.kind === "human";
+  const afterGrace = !graceReturn && (
+    seat?.kind === "passive" ||
+    (seat?.kind === "bot" && seat.substitute)
+  );
+  if (!graceReturn && !afterGrace) return false;
   if (!isSeatTokenValid(room, playerId, seatToken)) return "unauthorized";
+
+  if (afterGrace) {
+    if (room.returnBlocked.has(playerId)) return "blocked";
+    if ((room.returnAttempts[playerId] || 0) >= MAX_RETURN_ATTEMPTS) return "blocked";
+    if (room.returnPending[playerId]) return "pending";
+
+    const host = room.players.find(
+      p => p.id === room.hostId && p.ws && !p.disconnected
+    );
+    if (!host) return "hostOffline";
+
+    const deadline = Date.now() + RETURN_REQUEST_MS;
+    const timer = setTimeout(
+      () => denyReturn(room, playerId, "timeout"),
+      RETURN_REQUEST_MS
+    );
+    room.returnPending[playerId] = { ws, name, deadline, timer };
+    ws.roomCode = room.code;
+    ws.playerId = null;
+    ws.guestId = null;
+    ws.spectatorId = null;
+
+    const attemptsLeft = MAX_RETURN_ATTEMPTS - (room.returnAttempts[playerId] || 0);
+    sendTo(ws, { type: "returnPending", playerId, deadline, attemptsLeft });
+    sendTo(host.ws, { type: "returnRequest", playerId, name, deadline, attemptsLeft });
+    return "pending";
+  }
 
   if (room.turn === playerId) clearTimeout(room.autoTimer);
   if (slot) {
@@ -806,6 +932,10 @@ function returnPlayer(room, ws, playerId, name, requestedCode, seatToken) {
   slot.ws = ws;
   slot.disconnected = false;
   slot.hasState = false;
+  delete slot.disconnectKind;
+  delete slot.returnDeadline;
+  room.returnAttempts[playerId] = 0;
+  room.returnBlocked.delete(playerId);
   seat.kind = "human";
   seat.personality = null;
   seat.substitute = false;
@@ -821,7 +951,13 @@ function returnPlayer(room, ws, playerId, name, requestedCode, seatToken) {
       roomCode: room.code
     });
   }
-  sendTo(ws, { type: "rejoinOk", playerId, roomCode: room.code, seatToken: room.seatTokens[playerId] });
+  sendTo(ws, {
+    type: "rejoinOk",
+    playerId,
+    hostId: room.hostId,
+    roomCode: room.code,
+    seatToken: room.seatTokens[playerId]
+  });
   broadcastToRoom(room, {
     type: "playerReturned",
     playerId,
@@ -838,11 +974,193 @@ function returnPlayer(room, ws, playerId, name, requestedCode, seatToken) {
   return true;
 }
 
+// Возврат после грейса: только с разрешения хозяина, 20 секунд на ответ.
+function approveReturn(room, playerId) {
+  const pending = room.returnPending[playerId];
+  if (!pending) return false;
+  clearTimeout(pending.timer);
+  delete room.returnPending[playerId];
+
+  const seat = (room.seats || []).find(s => s.id === playerId);
+  if (!seat || !pending.ws) return false;
+
+  let slot = room.players.find(p => p.id === playerId);
+  if (!slot) {
+    slot = { id: playerId, name: pending.name, ready: true };
+    room.players.push(slot);
+  }
+
+  slot.ws = pending.ws;
+  slot.disconnected = false;
+  slot.hasState = false;
+  delete slot.disconnectKind;
+  delete slot.returnDeadline;
+  seat.kind = "human";
+  seat.personality = null;
+  seat.substitute = false;
+  room.returnAttempts[playerId] = 0;
+  room.returnBlocked.delete(playerId);
+
+  pending.ws.roomCode = room.code;
+  pending.ws.playerId = playerId;
+  pending.ws.guestId = null;
+  pending.ws.spectatorId = null;
+
+  sendTo(pending.ws, {
+    type: "returnApproved",
+    playerId,
+    hostId: room.hostId,
+    roomCode: room.code,
+    seatToken: room.seatTokens[playerId]
+  });
+  sendTo(pending.ws, {
+    type: "rejoinOk",
+    playerId,
+    hostId: room.hostId,
+    roomCode: room.code,
+    seatToken: room.seatTokens[playerId]
+  });
+  broadcastToRoom(room, {
+    type: "playerReturned",
+    playerId,
+    seats: room.seats.slice()
+  });
+
+  if (room.turn === playerId) clearTimeout(room.autoTimer);
+  loadMirror(room);
+  state.seatKinds[playerId] = "human";
+  saveMirror(room);
+  if (room.turn === playerId) armTurnDriver(room);
+  restorePlayerState(room, slot);
+  sendRelations(room);
+  sendTurnChecksum(room);
+  return true;
+}
+
+function denyReturn(room, playerId, reason = "denied") {
+  const pending = room.returnPending[playerId];
+  if (!pending) return false;
+  clearTimeout(pending.timer);
+  delete room.returnPending[playerId];
+
+  const attempts = (room.returnAttempts[playerId] || 0) + 1;
+  room.returnAttempts[playerId] = attempts;
+  const attemptsLeft = Math.max(0, MAX_RETURN_ATTEMPTS - attempts);
+  const blocked = attemptsLeft === 0;
+  if (blocked) room.returnBlocked.add(playerId);
+
+  sendTo(pending.ws, {
+    type: "returnDenied",
+    playerId,
+    reason,
+    attemptsLeft,
+    blocked
+  });
+  if (pending.ws) {
+    pending.ws.roomCode = null;
+    pending.ws.playerId = null;
+    pending.ws.guestId = null;
+    pending.ws.spectatorId = null;
+  }
+  const host = room.players.find(p => p.id === room.hostId);
+  sendTo(host && host.ws, {
+    type: "returnRequestResolved",
+    playerId,
+    approved: false,
+    attemptsLeft
+  });
+  return true;
+}
+
+// Хозяин не вернулся: его место убирается, новый хозяин — первый
+// подключённый человек, живая комната получает новый код.
+function handleHostLoss(room) {
+  const oldHostId = room.hostId;
+  const oldCode = room.code;
+  const newHost = room.players
+    .filter(p => p.id !== oldHostId && p.ws && !p.disconnected)
+    .sort((a, b) => a.id - b.id)[0];
+
+  if (!newHost) {
+    closeRoom(room, oldCode);
+    console.log(`Комната ${oldCode} закрыта: хозяин не вернулся, людей не осталось`);
+    return;
+  }
+
+  const slot = room.players.find(p => p.id === oldHostId);
+  if (slot) clearTimeout(slot.disconnectTimer);
+  room.players = room.players.filter(p => p.id !== oldHostId);
+  room.seats = (room.seats || []).filter(s => s.id !== oldHostId);
+  delete room.seatTokens[oldHostId];
+  delete room.returnPending[oldHostId];
+  room.returnBlocked.delete(oldHostId);
+  room.eliminatedSeats.add(oldHostId);
+  pruneRelations(room, oldHostId);
+
+  if (room.turn === oldHostId || !room.seats.some(s => s.id === room.turn)) {
+    room.turn = nextSeat(room, oldHostId);
+  }
+
+  // Убираем юнитов и здания хозяина, но не объявляем победу: комната
+  // продолжает жить под управлением нового хозяина.
+  if (room.mirror) {
+    loadMirror(room);
+    eliminatePlayer(oldHostId, room.turn);
+    state.gameOver = false;
+    state.winner = null;
+    delete state.seatKinds[oldHostId];
+    state.seatKinds[newHost.id] = "human";
+    saveMirror(room);
+    room.gameOverNotified = false;
+  }
+
+  room.hostId = newHost.id;
+  const newCode = migrateRoom(room, oldCode);
+  broadcastToRoom(room, {
+    type: "hostChanged",
+    hostId: newHost.id,
+    hostName: newHost.name,
+    previousHostId: oldHostId,
+    roomCode: newCode,
+    seats: room.seats.slice()
+  });
+
+  for (const player of room.players) {
+    sendTo(player.ws, {
+      type: "fullState",
+      roomCode: newCode,
+      playerId: player.id,
+      state: room.mirror
+    });
+  }
+  for (const spec of room.spectators || []) {
+    sendTo(spec.ws, {
+      type: "fullState",
+      roomCode: newCode,
+      playerId: null,
+      state: room.mirror
+    });
+  }
+
+  sendRoomUpdate(room);
+  sendRelations(room);
+  sendTurnChecksum(room);
+  armTurnDriver(room);
+  console.log(
+    `Хозяин ${oldHostId} не вернулся; новый хозяин ${newHost.id}, комната ${oldCode} -> ${newCode}`
+  );
+}
+
 // ---------- Боевое устранение ----------
 
 function eliminateSeat(room, code, playerId) {
   const slot = room.players.find(p => p.id === playerId);
   if (slot) clearTimeout(slot.disconnectTimer);
+  const pending = room.returnPending?.[playerId];
+  if (pending) clearTimeout(pending.timer);
+  delete room.returnPending?.[playerId];
+  room.returnBlocked?.delete(playerId);
+  delete room.returnAttempts?.[playerId];
   clearTimeout(room.autoTimer);
   if (!room.eliminatedSeats) room.eliminatedSeats = new Set();
   room.eliminatedSeats.add(playerId);
@@ -966,6 +1284,11 @@ wss.on("connection", (ws, req) => {
         lobbyTeams: {},
         lobbyColors: {},
         seatTokens: {},
+        hostId: 1,
+        returnAttempts: {},
+        returnBlocked: new Set(),
+        returnPending: {},
+        spectatorAttempts: new Map(),
         eliminatedSeats: new Set(),
         phase: "lobby",
         resumeLobby: false,
@@ -988,7 +1311,7 @@ wss.on("connection", (ws, req) => {
       ws.playerId = 1;
       const seatToken = issueSeatToken(room, 1);
 
-      sendTo(ws, { type: "roomCreated", roomCode: code, playerId: 1, mapId: room.mapId, seatToken });
+      sendTo(ws, { type: "roomCreated", roomCode: code, playerId: 1, hostId: 1, mapId: room.mapId, seatToken });
       sendRoomUpdate(room);
       console.log(`Создана комната ${code}`);
       return;
@@ -997,7 +1320,7 @@ wss.on("connection", (ws, req) => {
     // ---------- Назначение места хостом (селект в лобби) ----------
     if (message.type === "setLobbySeat") {
       const room = getRoom(ws);
-      if (!room || room.phase !== "lobby" || room.resumeLobby || ws.playerId !== 1) return;
+      if (!room || room.phase !== "lobby" || room.resumeLobby || ws.playerId !== room.hostId) return;
       const seatId = message.seatId;
       const maxSeats = mapMaxSeats(room);
       if (!Number.isInteger(seatId) || seatId < 2 || seatId > maxSeats) return;
@@ -1020,7 +1343,7 @@ wss.on("connection", (ws, req) => {
         occupant.ws.playerId = null;
         occupant.ws.spectatorId = spectatorId;
         sendTo(occupant.ws, {
-          type: "roomJoined",
+          type: "roomJoined", hostId: room.hostId,
           roomCode: room.code,
           playerId: null,
           spectatorId,
@@ -1037,7 +1360,7 @@ wss.on("connection", (ws, req) => {
         spec.ws.playerId = seatId;
         spec.ws.spectatorId = null;
         const seatToken = issueSeatToken(room, seatId);
-        sendTo(spec.ws, { type: "roomJoined", roomCode: spec.ws.roomCode, playerId: seatId, mapId: room.mapId, seatToken });
+        sendTo(spec.ws, { type: "roomJoined", hostId: room.hostId, roomCode: spec.ws.roomCode, playerId: seatId, mapId: room.mapId, seatToken });
       }
 
       normalizeLobbyColors(room);
@@ -1048,7 +1371,7 @@ wss.on("connection", (ws, req) => {
 
     if (message.type === "setLobbyTeam") {
       const room = getRoom(ws);
-      if (!room || room.phase !== "lobby" || room.resumeLobby || ws.playerId !== 1) return;
+      if (!room || room.phase !== "lobby" || room.resumeLobby || ws.playerId !== room.hostId) return;
       const seatId = message.seatId;
       const team = message.team;
       if (!Number.isInteger(seatId) || seatId < 1 || seatId > mapMaxSeats(room)) return;
@@ -1067,7 +1390,7 @@ wss.on("connection", (ws, req) => {
 
       const ownHumanSeat = seatId === ws.playerId &&
         room.players.some(player => player.id === seatId);
-      const hostBotSeat = ws.playerId === 1 && (room.resumeLobby
+      const hostBotSeat = ws.playerId === room.hostId && (room.resumeLobby
         ? room.seatDraft?.[seatId]?.kind === "bot"
         : room.lobbyBots.some(bot => bot.id === seatId));
       if (!ownHumanSeat && !hostBotSeat) return;
@@ -1081,14 +1404,23 @@ wss.on("connection", (ws, req) => {
     // ---------- Сохранение партии ----------
     if (message.type === "saveGame") {
       const room = getRoom(ws);
-      if (!room || room.phase !== "game" || ws.playerId !== 1) return;
+      if (!room || room.phase !== "game" || ws.playerId !== room.hostId) return;
 
       const token = crypto.randomBytes(8).toString("hex");
+      // Личные токены сохранения: по ним игрок после загрузки занимает СВОЁ
+      // место. Токен загрузки (token) остаётся только у хозяина.
+      const playerTokens = {};
+      for (const player of room.players) {
+        if (player.ws && !player.disconnected) {
+          playerTokens[player.id] = crypto.randomBytes(16).toString("hex");
+        }
+      }
       const save = {
         version: SAVE_VERSION,
         savedAt: Date.now(),
         mapId: room.mapId,
         turn: room.turn,
+        hostId: room.hostId || 1,
         players: (room.seats || []).map(s => {
           const human = room.players.find(p => p.id === s.id);
           return {
@@ -1102,6 +1434,7 @@ wss.on("connection", (ws, req) => {
         }),
         state: room.mirror || message.state,
         relations: room.relations || {},
+        tokens: playerTokens,
         token
       };
 
@@ -1109,14 +1442,28 @@ wss.on("connection", (ws, req) => {
         fs.writeFileSync(savePath(ws.roomCode), JSON.stringify(save));
         cleanOldSaves();
         const info = {
+          roomCode: room.code,
           savedAt: save.savedAt,
           mapId: save.mapId,
           turn: save.turn,
-          seats: save.players.length
+          seats: save.players.length,
+          hostId: save.hostId
         };
-        sendTo(ws, { type: "saveOk", token, ...info });
+        sendTo(ws, {
+          type: "saveOk",
+          token,
+          playerToken: playerTokens[ws.playerId] || null,
+          playerId: ws.playerId,
+          ...info
+        });
         for (const player of room.players) {
-          if (player.ws !== ws) sendTo(player.ws, { type: "saveAvailable", ...info });
+          if (player.ws === ws) continue;
+          sendTo(player.ws, {
+            type: "saveAvailable",
+            playerToken: playerTokens[player.id] || null,
+            playerId: player.id,
+            ...info
+          });
         }
         console.log(`Игра сохранена: комната ${ws.roomCode}`);
       } catch (error) {
@@ -1163,6 +1510,12 @@ wss.on("connection", (ws, req) => {
           save.players.map(seat => [seat.id, seat.color || save.state.playerColors?.[seat.id] || null])
         ),
         seatTokens: {},
+        hostId: save.hostId || 1,
+        saveTokens: save.tokens || {},
+        returnAttempts: {},
+        returnBlocked: new Set(),
+        returnPending: {},
+        spectatorAttempts: new Map(),
         eliminatedSeats: new Set(),
         phase: "lobby",
         resumeLobby: true,
@@ -1177,10 +1530,14 @@ wss.on("connection", (ws, req) => {
       };
 
       for (const seat of save.players) {
-        if (seat.id === 1) {
+        if (seat.id === room.hostId) {
           room.seatDraft[seat.id] = { kind: "human", guestId: null };
         } else if (seat.kind === "bot") {
           room.seatDraft[seat.id] = { kind: "bot", personality: seat.personality || "balanced", guestId: null };
+        } else if (seat.kind === "human") {
+          // Сохранённое человеческое место не отдаём первому желающему:
+          // его занимает владелец личного токена, либо хозяин открывает вручную.
+          room.seatDraft[seat.id] = { kind: "human", guestId: null, reserved: true };
         } else {
           room.seatDraft[seat.id] = { kind: "passive", guestId: null };
         }
@@ -1188,12 +1545,19 @@ wss.on("connection", (ws, req) => {
 
       normalizeLobbyColors(room);
       rooms.set(code, room);
-      room.players.push({ ws, id: 1, name: String(message.name || "Игрок 1").slice(0, 24), ready: true, hasState: false });
+      const hostId = room.hostId;
+      room.players.push({
+        ws,
+        id: hostId,
+        name: String(message.name || `Игрок ${hostId}`).slice(0, 24),
+        ready: true,
+        hasState: false
+      });
       ws.roomCode = code;
-      ws.playerId = 1;
+      ws.playerId = hostId;
 
-      const seatToken = issueSeatToken(room, 1);
-      sendTo(ws, { type: "roomJoined", roomCode: code, playerId: 1, mapId: room.mapId, resumeLobby: true, seatToken });
+      const seatToken = issueSeatToken(room, hostId);
+      sendTo(ws, { type: "roomJoined", hostId: room.hostId, roomCode: code, playerId: hostId, mapId: room.mapId, resumeLobby: true, seatToken });
       sendRoomUpdate(room);
       console.log(`Комната ${code} возобновлена из сохранения`);
       return;
@@ -1242,7 +1606,7 @@ wss.on("connection", (ws, req) => {
             });
           }
           sendTo(ws, {
-            type: "roomJoined",
+            type: "roomJoined", hostId: room.hostId,
             roomCode: room.code,
             playerId: null,
             spectatorId,
@@ -1264,34 +1628,102 @@ wss.on("connection", (ws, req) => {
             sendTo(ws, { type: "error", code: "rejoinUnauthorized", roomCode: code });
             return;
           }
+          if (returned === "blocked") {
+            sendTo(ws, { type: "error", code: "returnBlocked", roomCode: code });
+            return;
+          }
+          if (returned === "hostOffline") {
+            sendTo(ws, { type: "error", code: "hostOffline", roomCode: code });
+            return;
+          }
           if (returned) return;
         }
 
-        if (seat && seat.kind === "passive") {
+        if (seat && (seat.kind === "passive" || seat.kind === "bot")) {
           const guestId = room.nextGuestId++;
           room.guests.push({ ws, guestId, name, requestedSeat: wanted });
           ws.roomCode = room.code;
           ws.guestId = guestId;
           sendTo(ws, { type: "waitingApproval" });
-          const host = room.players.find(p => p.id === 1);
+          const host = room.players.find(p => p.id === room.hostId);
           sendTo(host && host.ws, { type: "guestRequest", guestId, name, seatId: wanted });
           return;
         }
 
-        sendTo(ws, { type: "error", code: "roomFull", roomCode: code });
+        // Свободных мест нет: наблюдатель — только с подтверждением хозяина.
+        if ((room.spectators || []).length >= MAX_SPECTATORS) {
+          sendTo(ws, { type: "error", code: "spectatorsFull", roomCode: code });
+          return;
+        }
+        const attempts = (room.spectatorAttempts.get(ws.clientIp) || 0) + 1;
+        if (attempts > 2) {
+          sendTo(ws, { type: "error", code: "entryBlocked", roomCode: code });
+          return;
+        }
+        room.spectatorAttempts.set(ws.clientIp, attempts);
+        const guestId = room.nextGuestId++;
+        room.guests.push({
+          ws,
+          guestId,
+          name,
+          requestedSeat: null,
+          requestedSpectator: true
+        });
+        ws.roomCode = room.code;
+        ws.guestId = guestId;
+        sendTo(ws, { type: "waitingApproval" });
+        const host = room.players.find(p => p.id === room.hostId);
+        sendTo(host && host.ws, {
+          type: "guestRequest",
+          guestId,
+          name,
+          seatId: null,
+          spectator: true
+        });
         return;
       }
 
       if (room.resumeLobby) {
         const guestId = room.nextGuestId++;
-        const preferred = message.preferredSeat;
+        const preferred = Number.isInteger(message.preferredSeat)
+          ? message.preferredSeat
+          : null;
         const draft = preferred ? room.seatDraft[preferred] : null;
         let autoSeated = false;
-        if (draft && draft.kind === "passive") { draft.kind = "human"; draft.guestId = guestId; autoSeated = true; }
+
+        // Личный токен сохранения: занимает ровно своё сохранённое место.
+        if (
+          draft && !draft.guestId &&
+          (draft.kind === "human" || draft.kind === "passive") &&
+          tokensEqual(room.saveTokens?.[preferred], message.saveToken)
+        ) {
+          draft.kind = "human";
+          draft.guestId = guestId;
+          draft.reserved = false;
+          autoSeated = true;
+        }
+
+        // Старые сохранения и места, открытые хозяином вручную: без токена
+        // можно сесть только на свободное пассивное место.
+        if (!autoSeated && draft && draft.kind === "passive" && !draft.guestId) {
+          draft.kind = "human";
+          draft.guestId = guestId;
+          autoSeated = true;
+        }
+
         room.guests.push({ ws, guestId, name, requestedSeat: autoSeated ? preferred : null });
         ws.roomCode = room.code;
         ws.guestId = guestId;
-        sendTo(ws, { type: "roomJoined", roomCode: room.code, playerId: null, guestId, mapId: room.mapId, resumeLobby: true });
+        sendTo(ws, {
+          type: "roomJoined",
+          hostId: room.hostId,
+          roomCode: room.code,
+          playerId: null,
+          guestId,
+          mapId: room.mapId,
+          resumeLobby: true,
+          claimedSeat: autoSeated ? preferred : null
+        });
         sendRoomUpdate(room);
         return;
       }
@@ -1312,29 +1744,37 @@ wss.on("connection", (ws, req) => {
         ws.roomCode = room.code;
         ws.playerId = newId;
         const seatToken = issueSeatToken(room, newId);
-        sendTo(ws, { type: "roomJoined", roomCode: room.code, playerId: newId, mapId: room.mapId, seatToken });
+        sendTo(ws, { type: "roomJoined", hostId: room.hostId, roomCode: room.code, playerId: newId, mapId: room.mapId, seatToken });
         sendRoomUpdate(room);
         console.log(`Игрок ${newId} зашёл в комнату ${room.code}`);
         return;
       }
 
-      // Мест нет: наблюдатель (лимит MAX_SPECTATORS)
+      // Мест нет: наблюдатель — только с подтверждением хозяина.
       if ((room.spectators || []).length >= MAX_SPECTATORS) {
         sendTo(ws, { type: "error", code: "spectatorsFull" });
         return;
       }
 
-      const spectatorId = room.nextSpectatorId++;
-      room.spectators.push({ ws, id: spectatorId, name });
+      const guestId = room.nextGuestId++;
+      room.guests.push({
+        ws,
+        guestId,
+        name,
+        requestedSeat: null,
+        requestedSpectator: true
+      });
       ws.roomCode = room.code;
-      ws.spectatorId = spectatorId;
-      sendTo(ws, { type: "roomJoined", roomCode: room.code, playerId: null, spectatorId, mapId: room.mapId });
-      sendRoomUpdate(room);
-
-      // Хосту — только информационное сообщение, без кнопок
-      const host = room.players.find(p => p.id === 1);
-      sendTo(host && host.ws, { type: "spectatorJoined", spectatorId, name });
-      console.log(`Наблюдатель ${spectatorId} (${name}) в комнате ${room.code}`);
+      ws.guestId = guestId;
+      sendTo(ws, { type: "waitingApproval" });
+      const host = room.players.find(p => p.id === room.hostId);
+      sendTo(host && host.ws, {
+        type: "guestRequest",
+        guestId,
+        name,
+        seatId: null,
+        spectator: true
+      });
       return;
     }
 
@@ -1351,23 +1791,23 @@ wss.on("connection", (ws, req) => {
 
     if (message.type === "setMap") {
       const room = getRoom(ws);
-      if (!room || room.phase !== "lobby" || ws.playerId !== 1) return;
+      if (!room || room.phase !== "lobby" || ws.playerId !== room.hostId) return;
       if (room.resumeLobby || room.saveData) return;
       room.mapId = String(message.mapId || "classic").slice(0, 32);
 
       // Смена карты на меньшую вместимость: срезаем лишние места
       const maxSeats = mapMaxSeats(room);
       room.lobbyBots = room.lobbyBots.filter(b => b.id <= maxSeats);
-      const excess = room.players.filter(p => p.id !== 1 && p.id > maxSeats);
+      const excess = room.players.filter(p => p.id !== room.hostId && p.id > maxSeats);
       for (const p of excess) {
         const spectatorId = room.nextSpectatorId++;
         room.spectators.push({ ws: p.ws, id: spectatorId, name: p.name });
         delete room.seatTokens[p.id];
         p.ws.playerId = null;
         p.ws.spectatorId = spectatorId;
-        sendTo(p.ws, { type: "roomJoined", roomCode: p.ws.roomCode, playerId: null, spectatorId, mapId: room.mapId });
+        sendTo(p.ws, { type: "roomJoined", hostId: room.hostId, roomCode: p.ws.roomCode, playerId: null, spectatorId, mapId: room.mapId });
       }
-      room.players = room.players.filter(p => p.id === 1 || p.id <= maxSeats);
+      room.players = room.players.filter(p => p.id === room.hostId || p.id <= maxSeats);
 
       sendRoomUpdate(room);
       return;
@@ -1376,10 +1816,10 @@ wss.on("connection", (ws, req) => {
     // ---------- Рассадка в лобби возврата ----------
     if (message.type === "setSeat") {
       const room = getRoom(ws);
-      if (!room || !room.resumeLobby || ws.playerId !== 1) return;
+      if (!room || !room.resumeLobby || ws.playerId !== room.hostId) return;
       const seatId = message.seatId;
       const kind = message.kind;
-      if (!room.seatDraft[seatId] || seatId === 1) return;
+      if (!room.seatDraft[seatId] || seatId === room.hostId) return;
       if (kind !== "human" && kind !== "passive" && kind !== "eliminate" && kind !== "bot") return;
 
       const guestId = kind === "human" ? message.guestId : null;
@@ -1401,7 +1841,7 @@ wss.on("connection", (ws, req) => {
     if (message.type === "startGame") {
       const room = getRoom(ws);
       if (!room || room.resumeLobby) return;
-      if (ws.playerId !== 1) return;
+      if (ws.playerId !== room.hostId) return;
 
       normalizeLobbyColors(room);
       const seats = [
@@ -1451,6 +1891,7 @@ wss.on("connection", (ws, req) => {
 
       broadcastToRoom(room, {
         type: "gameStart",
+        hostId: room.hostId,
         mapId: room.mapId,
         seats: seats.slice(),
         eliminated: [],
@@ -1466,7 +1907,7 @@ wss.on("connection", (ws, req) => {
     // ---------- Старт возобновлённой игры ----------
     if (message.type === "startResumeGame") {
       const room = getRoom(ws);
-      if (!room || !room.resumeLobby || ws.playerId !== 1) return;
+      if (!room || !room.resumeLobby || ws.playerId !== room.hostId) return;
 
       normalizeLobbyColors(room);
       const eliminated = [];
@@ -1491,8 +1932,8 @@ wss.on("connection", (ws, req) => {
           substitute: false
         });
         if (draft.kind === "human") {
-          if (seatId === 1) {
-            players.push(room.players.find(p => p.id === 1));
+          if (seatId === room.hostId) {
+            players.push(room.players.find(p => p.id === room.hostId));
           } else {
             const guest = (room.guests || []).find(g => g.guestId === draft.guestId);
             if (guest) {
@@ -1528,7 +1969,7 @@ wss.on("connection", (ws, req) => {
         player.ws.roomCode = ws.roomCode;
         player.ws.guestId = null;
         const seatToken = room.seatTokens[player.id] || issueSeatToken(room, player.id);
-        sendTo(player.ws, { type: "roomJoined", roomCode: ws.roomCode, playerId: player.id, mapId: room.mapId, seatToken });
+        sendTo(player.ws, { type: "roomJoined", hostId: room.hostId, roomCode: ws.roomCode, playerId: player.id, mapId: room.mapId, seatToken });
       }
 
       let turn = room.saveData.turn;
@@ -1552,6 +1993,7 @@ wss.on("connection", (ws, req) => {
 
       broadcastToRoom(room, {
         type: "gameStart",
+        hostId: room.hostId,
         mapId: room.mapId,
         seats: seats.slice(),
         eliminated,
@@ -1586,21 +2028,57 @@ wss.on("connection", (ws, req) => {
     // ---------- Возврат владельца пассив-места ----------
     if (message.type === "acceptGuest") {
       const room = getRoom(ws);
-      if (!room || room.phase !== "game" || ws.playerId !== 1) return;
+      if (!room || room.phase !== "game" || ws.playerId !== room.hostId) return;
       const guest = (room.guests || []).find(g => g.guestId === message.guestId);
-      const seat = (room.seats || []).find(s => s.id === message.seatId && s.kind === "passive");
-      if (!guest || !seat) return;
+      if (!guest) return;
+
+      if (!message.seatId) {
+        if ((room.spectators || []).length >= MAX_SPECTATORS) {
+          sendTo(guest.ws, { type: "error", code: "spectatorsFull" });
+          return;
+        }
+        const spectatorId = room.nextSpectatorId++;
+        room.spectators.push({ ws: guest.ws, id: spectatorId, name: guest.name });
+        room.spectatorAttempts.delete(guest.ws.clientIp);
+        room.guests = room.guests.filter(g => g !== guest);
+        guest.ws.roomCode = ws.roomCode;
+        guest.ws.guestId = null;
+        guest.ws.spectatorId = spectatorId;
+        sendTo(guest.ws, {
+          type: "roomJoined",
+          hostId: room.hostId,
+          roomCode: room.code,
+          playerId: null,
+          spectatorId,
+          mapId: room.mapId
+        });
+        sendTo(guest.ws, {
+          type: "fullState",
+          roomCode: room.code,
+          playerId: null,
+          state: room.mirror
+        });
+        sendRoomUpdate(room);
+        return;
+      }
+
+      const seat = (room.seats || []).find(s =>
+        s.id === message.seatId && (s.kind === "passive" || s.kind === "bot")
+      );
+      if (!seat || room.returnPending[seat.id]) return;
 
       seat.kind = "human";
       seat.personality = null;
+      seat.substitute = false;
       room.guests = room.guests.filter(g => g !== guest);
+      room.players = room.players.filter(p => p.id !== seat.id);
       room.players.push({ ws: guest.ws, id: seat.id, name: guest.name, ready: true, hasState: false });
       guest.ws.roomCode = ws.roomCode;
       guest.ws.playerId = seat.id;
       guest.ws.guestId = null;
       const seatToken = issueSeatToken(room, seat.id);
 
-      sendTo(guest.ws, { type: "roomJoined", roomCode: ws.roomCode, playerId: seat.id, mapId: room.mapId, seatToken });
+      sendTo(guest.ws, { type: "roomJoined", hostId: room.hostId, roomCode: ws.roomCode, playerId: seat.id, mapId: room.mapId, seatToken });
       broadcastToRoom(room, { type: "playerReturned", playerId: seat.id, seats: room.seats.slice() });
 
       if (room.mirror) { loadMirror(room); state.seatKinds[seat.id] = "human"; saveMirror(room); }
@@ -1614,13 +2092,72 @@ wss.on("connection", (ws, req) => {
 
     if (message.type === "denyGuest") {
       const room = getRoom(ws);
-      if (!room || ws.playerId !== 1) return;
+      if (!room || ws.playerId !== room.hostId) return;
       const guest = (room.guests || []).find(g => g.guestId === message.guestId);
       if (!guest) return;
       sendTo(guest.ws, { type: "guestRequestDenied" });
       room.guests = room.guests.filter(g => g !== guest);
       guest.ws.roomCode = null;
       guest.ws.guestId = null;
+      return;
+    }
+
+    // ---------- Решение хозяина по пассивному месту ----------
+    if (message.type === "seatDecision") {
+      const room = getRoom(ws);
+      if (!room || room.phase !== "game" || ws.playerId !== room.hostId) return;
+      const playerId = message.playerId;
+      const choice = message.choice;
+      if (!["passive", "bot", "remove"].includes(choice)) return;
+      const seat = (room.seats || []).find(s => s.id === playerId);
+      if (!seat || playerId === room.hostId) return;
+
+      const pending = room.returnPending[playerId];
+      if (pending) {
+        clearTimeout(pending.timer);
+        delete room.returnPending[playerId];
+        sendTo(pending.ws, {
+          type: "returnDenied",
+          playerId,
+          reason: "seatDecision",
+          attemptsLeft: MAX_RETURN_ATTEMPTS - (room.returnAttempts[playerId] || 0),
+          blocked: false
+        });
+        pending.ws.roomCode = null;
+      }
+
+      if (choice === "passive") {
+        seat.kind = "passive";
+        seat.personality = null;
+        seat.substitute = false;
+        if (room.mirror) {
+          loadMirror(room);
+          state.seatKinds[playerId] = "passive";
+          saveMirror(room);
+        }
+        armTurnDriver(room);
+        sendTurnChecksum(room);
+      } else if (choice === "bot") {
+        substituteSeatWithBot(room, room.code, playerId);
+      } else {
+        eliminateSeat(room, room.code, playerId);
+      }
+      sendTo(ws, { type: "seatDecisionResolved", playerId, choice });
+      return;
+    }
+
+    // ---------- Возврат после грейса ----------
+    if (message.type === "approveReturn") {
+      const room = getRoom(ws);
+      if (!room || room.phase !== "game" || ws.playerId !== room.hostId) return;
+      approveReturn(room, message.playerId);
+      return;
+    }
+
+    if (message.type === "denyReturn") {
+      const room = getRoom(ws);
+      if (!room || room.phase !== "game" || ws.playerId !== room.hostId) return;
+      denyReturn(room, message.playerId, "hostDenied");
       return;
     }
 
@@ -1651,7 +2188,7 @@ wss.on("connection", (ws, req) => {
       if (room.phase === "lobby") {
         if (playerId !== null) delete room.seatTokens[playerId];
         room.players = room.players.filter(p => p.ws !== ws);
-        if (playerId === 1) {
+        if (playerId === room.hostId) {
           for (const player of room.players) sendTo(player.ws, { type: "roomClosed", code: "hostLeft" });
           for (const guest of room.guests || []) sendTo(guest.ws, { type: "roomClosed", code: "hostLeft" });
           for (const spec of room.spectators || []) sendTo(spec.ws, { type: "roomClosed", code: "hostLeft" });
@@ -1664,11 +2201,18 @@ wss.on("connection", (ws, req) => {
           }
         }
       } else {
-        if (room.players.length === 1 && room.players.some(p => p.ws === ws)) {
-          sendTo(ws, { type: "gameGone", roomCode: code });
+        const leavingSlot = room.players.find(p => p.id === playerId);
+        if (leavingSlot) leavingSlot.ws = null;
+        const returnUntil = beginSeatGrace(room, playerId, "voluntary");
+        if (returnUntil) {
+          sendTo(ws, {
+            type: "leaveAccepted",
+            roomCode: code,
+            playerId,
+            returnUntil
+          });
         }
-        substituteSeatWithBot(room, code, playerId);
-        delete room.seatTokens[playerId];
+        // Мягкий выход: место и токен сохраняются на время грейса.
       }
       return;
     }
@@ -1696,6 +2240,10 @@ wss.on("connection", (ws, req) => {
       );
       if (returned === "unauthorized") {
         sendTo(ws, { type: "error", code: "rejoinUnauthorized", roomCode: requestedCode });
+      } else if (returned === "blocked") {
+        sendTo(ws, { type: "error", code: "returnBlocked", roomCode: requestedCode });
+      } else if (returned === "hostOffline") {
+        sendTo(ws, { type: "error", code: "hostOffline", roomCode: requestedCode });
       } else if (!returned) {
         sendTo(ws, { type: "gameGone", roomCode: requestedCode });
       }
@@ -1831,7 +2379,7 @@ wss.on("connection", (ws, req) => {
       room.players = room.players.filter(player => player !== leaving);
       delete room.seatTokens[leaving.id];
 
-      if (leaving.id === 1) {
+      if (leaving.id === room.hostId) {
         for (const player of room.players) sendTo(player.ws, { type: "roomClosed", code: "hostLeft" });
         for (const guest of room.guests || []) sendTo(guest.ws, { type: "roomClosed", code: "hostLeft" });
         for (const spec of room.spectators || []) sendTo(spec.ws, { type: "roomClosed", code: "hostLeft" });
@@ -1849,27 +2397,8 @@ wss.on("connection", (ws, req) => {
 
     const slot = room.players.find(p => p.id === playerId);
     if (!slot || slot.ws !== ws) return;
-    slot.disconnected = true;
     slot.ws = null;
-    slot.hasState = false;
-    if (room.turn === playerId && room.turnDeadline) {
-      room.turnRemaining = Math.max(0, room.turnDeadline - Date.now());
-      room.turnDeadline = null;
-      clearTimeout(room.autoTimer);
-      room.autoTimer = null;
-    }
-    broadcastToRoom(room, {
-      type: "opponentDisconnected",
-      playerId,
-      waitUntil: Date.now() + RECONNECT_GRACE_MS
-    });
-    clearTimeout(slot.disconnectTimer);
-    slot.disconnectTimer = setTimeout(() => {
-      const currentCode = resolveRoomCode(code);
-      const current = rooms.get(currentCode);
-      if (!current) return;
-      expireDisconnect(current, currentCode, playerId);
-    }, RECONNECT_GRACE_MS);
+    beginSeatGrace(room, playerId, "network");
   });
 });
 

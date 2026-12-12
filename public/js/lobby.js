@@ -17,6 +17,7 @@ let myRoomCode = null;
 let myGuestId = null;
 let mySpectatorId = null;
 let mySeatToken = null;
+let myHostId = 1;
 let isHost = false;
 let resumeLobby = false;
 let myReady = false;
@@ -142,9 +143,16 @@ function renderResumeCards() {
       btn.dataset.type = type;
       btn.dataset.code = card.code;
       const label = document.createElement("span");
+      const isSaveHost = type === "saved" &&
+        !!card.token &&
+        (card.hostId ? card.playerId === card.hostId : card.playerId === 1);
       const labelKey = type === "active"
         ? card.spectator ? "resumeSpectatorCard" : "resumeActiveCard"
-        : card.playerId === 1 ? "resumeHostCard" : "resumeJoinCard";
+        : isSaveHost
+          ? "resumeHostCard"
+          : card.playerToken
+            ? "resumeSavedJoin"
+            : "resumeWaitingHost";
       label.textContent = `${t(labelKey)}: ${card.code}`;
       btn.appendChild(label);
 
@@ -156,13 +164,24 @@ function renderResumeCards() {
         meta.textContent = `${date} · ${t(mapDef.nameKey)} · ` +
           `${t("turn")}: ${card.turn ?? "?"}`;
       } else {
-        meta.textContent = card.spectator ? t("eliminatedSpectator") : t("activeCardMeta");
+        const left = card.returnUntil
+          ? Math.max(0, Math.ceil((card.returnUntil - Date.now()) / 1000))
+          : 0;
+        if (card.spectator) {
+          meta.textContent = t("eliminatedSpectator");
+        } else if (card.returnUntil && left > 0) {
+          meta.textContent = t("returnCountdown").replace("{seconds}", left);
+        } else if (card.returnUntil) {
+          meta.textContent = t("returnPassiveCard");
+        } else {
+          meta.textContent = t("activeCardMeta");
+        }
       }
       btn.appendChild(meta);
 
       btn.addEventListener("click", () => {
         const name = (el("nickname").value || "").trim() || t("defaultName");
-        if (card.type === "saved" && card.playerId === 1 && card.token) {
+        if (isSaveHost) {
           sendMessage({
             type: "resumeGame",
             roomCode: card.code,
@@ -178,6 +197,7 @@ function renderResumeCards() {
             resumeSaved: card.type === "saved",
             joinAsSpectator: !!card.spectator,
             seatToken: card.type === "active" ? card.seatToken || null : null,
+            saveToken: card.type === "saved" ? card.playerToken || null : null,
             name,
             build: BUILD
           });
@@ -486,14 +506,16 @@ function renderSeatDraft(update) {
     label.textContent = `${t("seatLabel")} ${seatId}: `;
     li.appendChild(label);
 
-    if (seatId === 1 || !isHost) {
-      const kindText = d.kind === "bot"
-        ? t("seatBot")
-        : d.kind === "passive"
-          ? t("seatPassive")
-          : d.kind === "eliminate"
-            ? t("seatEliminate")
-            : t("seatHuman");
+    if (!isHost) {
+      const kindText = d.reserved
+        ? t("seatReserved")
+        : d.kind === "bot"
+          ? t("seatBot")
+          : d.kind === "passive"
+            ? t("seatPassive")
+            : d.kind === "eliminate"
+              ? t("seatEliminate")
+              : t("seatHuman");
       const span = document.createElement("span");
       span.textContent = kindText;
       li.appendChild(span);
@@ -523,11 +545,21 @@ function renderSeatDraft(update) {
       select.appendChild(option);
     }
 
-    const current = d.kind === "bot"
-      ? `bot:${d.personality || "balanced"}`
-      : d.kind === "human"
-        ? `human:${d.guestId}`
-        : d.kind;
+    if (d.reserved) {
+      const option = document.createElement("option");
+      option.value = "reserved";
+      option.textContent = t("seatReserved");
+      option.disabled = true;
+      select.appendChild(option);
+    }
+
+    const current = d.reserved
+      ? "reserved"
+      : d.kind === "bot"
+        ? `bot:${d.personality || "balanced"}`
+        : d.kind === "human"
+          ? `human:${d.guestId}`
+          : d.kind;
     select.value = current;
 
     select.addEventListener("change", () => {
@@ -559,6 +591,7 @@ function handleMessage(message) {
     mySpectatorId = null;
     mySeatToken = message.seatToken || null;
     saveSeatSession(myRoomCode, myPlayerId, mySeatToken);
+    myHostId = message.hostId || message.playerId || 1;
     isHost = true;
     resumeLobby = false;
     myReady = false;
@@ -573,7 +606,8 @@ function handleMessage(message) {
     mySpectatorId = message.spectatorId || null;
     mySeatToken = message.seatToken || null;
     saveSeatSession(myRoomCode, myPlayerId, mySeatToken);
-    isHost = message.playerId === 1;
+    myHostId = message.hostId || 1;
+    isHost = message.playerId !== null && message.playerId === myHostId;
     resumeLobby = !!message.resumeLobby;
     myReady = !!message.resumeLobby;
     showLobby();
@@ -587,7 +621,8 @@ function handleMessage(message) {
     mySpectatorId = null;
     mySeatToken = message.seatToken || null;
     saveSeatSession(myRoomCode, myPlayerId, mySeatToken);
-    isHost = message.playerId === 1;
+    myHostId = message.hostId || 1;
+    isHost = message.playerId === myHostId;
     resumeLobby = false;
     myReady = true;
     return;
@@ -605,6 +640,18 @@ function handleMessage(message) {
 
   if (message.type === "roomUpdate") {
     lastUpdate = message;
+    if (message.hostId) {
+      myHostId = message.hostId;
+      isHost = myPlayerId !== null && myPlayerId === myHostId;
+    }
+    renderLobby();
+    return;
+  }
+
+  if (message.type === "hostChanged") {
+    myHostId = message.hostId || 1;
+    isHost = myPlayerId !== null && myPlayerId === myHostId;
+    if (lastUpdate) lastUpdate.hostId = myHostId;
     renderLobby();
     return;
   }
@@ -616,6 +663,29 @@ function handleMessage(message) {
 
   if (message.type === "waitingApproval") {
     el("lobbyStatus").textContent = t("waitingApproval");
+    return;
+  }
+
+  if (message.type === "returnPending") {
+    if (!el("menuScreen").classList.contains("hidden")) {
+      el("menuStatus").textContent = t("returnPendingHost").replace(
+        "{seconds}",
+        Math.ceil((message.deadline - Date.now()) / 1000)
+      );
+    }
+    return;
+  }
+
+  if (message.type === "returnDenied") {
+    if (!el("menuScreen").classList.contains("hidden")) {
+      el("menuStatus").textContent = message.blocked
+        ? t("returnBlockedNotice")
+        : t("returnDeniedNotice").replace("{count}", message.attemptsLeft);
+    }
+    return;
+  }
+
+  if (message.type === "returnApproved") {
     return;
   }
 
@@ -647,6 +717,9 @@ function handleMessage(message) {
       removeResumeCard(message.roomCode, "active");
     }
     if (message.code === "roomFull" && message.roomCode) {
+      removeResumeCard(message.roomCode, "active");
+    }
+    if (message.code === "returnBlocked" && message.roomCode) {
       removeResumeCard(message.roomCode, "active");
     }
     const text = t(message.code) || message.code;
@@ -765,17 +838,25 @@ export function initLobby(callbacks) {
   });
 
   renderResumeCards();
+  // Обновляем обратный отсчёт карточек возврата.
+  setInterval(() => {
+    const cards = readResumeCards();
+    if (Object.values(cards).some(card => card.type === "active" && card.returnUntil)) {
+      renderResumeCards();
+    }
+  }, 1000);
   setInterval(() => {
     if (!el("menuScreen").classList.contains("hidden")) renderResumeCards();
   }, 1000);
 }
 
-export function restorePlayerIdentity(roomCode, playerId) {
+export function restorePlayerIdentity(roomCode, playerId, hostId = null) {
   myRoomCode = roomCode;
   myPlayerId = playerId;
+  if (hostId) myHostId = hostId;
   myGuestId = null;
   mySpectatorId = null;
-  isHost = playerId === 1;
+  isHost = playerId === myHostId;
   resumeLobby = false;
   myReady = true;
   saveGameSession(roomCode, playerId);
@@ -783,6 +864,10 @@ export function restorePlayerIdentity(roomCode, playerId) {
     seatToken: mySeatToken,
     expiresAt: null
   });
+}
+
+export function getMyHostId() {
+  return myHostId;
 }
 
 export function getMyPlayerId() {

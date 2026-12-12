@@ -157,9 +157,12 @@ test("join/start/endTurn/save и авторизованный rejoin", async () 
 
     host.send("saveGame");
     const saved = await host.waitFor("saveOk");
-    assert.equal(saved.roomCode, undefined);
+    assert.equal(saved.roomCode, code);
     assert.ok(saved.token);
-    await guest.waitFor("saveAvailable");
+    assert.ok(saved.playerToken);
+    const available = await guest.waitFor("saveAvailable");
+    assert.ok(available.playerToken);
+    assert.notEqual(available.playerToken, saved.playerToken);
     const saveText = await fs.readFile(path.join(saves, `${code}.json`), "utf8");
     assert.equal(saveText.includes(created.seatToken), false);
     assert.equal(saveText.includes(joined.seatToken), false);
