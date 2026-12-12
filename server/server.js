@@ -1092,6 +1092,8 @@ function handleHostLoss(room) {
   room.players = room.players.filter(p => p.id !== oldHostId);
   room.seats = (room.seats || []).filter(s => s.id !== oldHostId);
   delete room.seatTokens[oldHostId];
+  const oldPending = room.returnPending[oldHostId];
+  if (oldPending) clearTimeout(oldPending.timer);
   delete room.returnPending[oldHostId];
   room.returnBlocked.delete(oldHostId);
   room.eliminatedSeats.add(oldHostId);

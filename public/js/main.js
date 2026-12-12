@@ -1520,6 +1520,7 @@ onNetworkMessage((message) => {
   } else if (message.type === "seatDecisionResolved") {
     removeHostPrompt(`seat:${message.playerId}`);
   } else if (message.type === "returnRequest") {
+    removeHostPrompt(`seat:${message.playerId}`);
     addHostPrompt(
       `return:${message.playerId}`,
       t("returnRequestTitle").replace("{player}", message.playerId),
