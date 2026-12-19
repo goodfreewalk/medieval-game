@@ -245,6 +245,22 @@ async function clickResumeCard(page, code, type = "saved") {
   await card.click();
 }
 
+// Предикат waitForFunction в playwright-core не ждёт async-функцию
+// (Promise считается truthy), поэтому состояние опрашиваем через evaluate.
+async function waitForRelations(page, predicate, timeout = 8000) {
+  const deadline = Date.now() + timeout;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = await page.evaluate(async () => {
+      const stateModule = await import("/js/state.js");
+      return stateModule.state.relations || {};
+    });
+    if (predicate(last)) return last;
+    await page.waitForTimeout(100);
+  }
+  throw new Error(`relations не дождались: ${JSON.stringify(last)}`);
+}
+
 async function leaveGame(page) {
   // Кнопка выхода в игре требует подтверждения вторым нажатием.
   await page.click("#leaveGameBtn");
@@ -609,10 +625,12 @@ test("захват чужого здания в конце хода ухудша
     await waitGame(hostPage.page);
 
     await hostPage.page.click("#endTurn");
-    await hostPage.page.waitForFunction(async () => {
-      const s = await import("/js/state.js");
-      return s.state.relations?.[2]?.[1] === -20;
-    }, null, { timeout: 8000 });
+    const relations = await waitForRelations(
+      hostPage.page,
+      value => typeof value?.[2]?.[1] === "number" && value[2][1] <= -19
+    );
+    // Захват даёт -20, штатный decay в том же ходе — -19.
+    assert.ok(relations[2][1] <= -19, `ожидались испорченные отношения, получено ${relations[2][1]}`);
 
     await assertNoPageErrors([
       { page: hostPage.page, errors: hostPage.errors }
