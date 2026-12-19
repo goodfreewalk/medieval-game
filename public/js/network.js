@@ -1,5 +1,22 @@
 import { BUILD } from "./build.js";
 
+/**
+ * Исходящее сообщение клиент→сервер (поля опциональны по типу).
+ * @typedef {Object} ClientMessage
+ * @property {string} type
+ * @property {string} [roomCode]
+ * @property {number|null} [playerId]
+ * @property {number|null} [preferredSeat]
+ * @property {string} [seatToken]
+ * @property {string} [saveToken]
+ * @property {string} [token]        токен загрузки сохранения хозяином
+ * @property {string} [name]
+ * @property {boolean} [resumeSaved]
+ * @property {boolean} [joinAsSpectator]
+ * @property {string} [build]
+ * @property {Object} [action]       { kind, ... } для gameAction
+ */
+
 // Адрес сервера: тот же хост + базовый путь страницы (/v1/ или /).
 const protocol = location.protocol === "https:" ? "wss:" : "ws:";
 const basePath = new URL(".", document.baseURI).pathname;

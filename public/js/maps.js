@@ -245,11 +245,9 @@ export function parseMap(mapDef) {
     terrain.push(row);
   }
 
-  // ВАЖНО: старты строго по порядку владельцев + заглушка на индексе 0.
-  // Модуль юнитов берёт старт по индексу, равному номеру игрока,
-  // поэтому без заглушки юниты игрока 1 уезжали в угол игрока 2 и т.д.
+  // Старты в порядке владельцев — createInitialUnits идёт по списку,
+  // а не по индексу игрока.
   starts.sort((a, b) => a.owner - b.owner);
-  starts.unshift({ x: -1, y: -1, owner: 0 });
 
   return { terrain, owners, starts, size };
 }

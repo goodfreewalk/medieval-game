@@ -1,5 +1,3 @@
-export const MAP_SIZE = 16;
-
 // Типы местности
 export const TERRAIN = {
   GRASS: 0,

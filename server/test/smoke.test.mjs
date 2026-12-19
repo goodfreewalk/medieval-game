@@ -344,3 +344,113 @@ test("действия вне карты возвращают отказ, а н�
   assert.deepEqual(applySendGold(2, 0, -5, 10), { success: false });
   assert.deepEqual(applySendGold(2, 0.5, 0, 10), { success: false });
 });
+
+test("две комнаты одновременно: ходы не смешивают зеркала", async () => {
+  const port = await freePort();
+  const saves = await fs.mkdtemp(path.join(os.tmpdir(), "medieval-two-rooms-"));
+  const server = spawn(process.execPath, ["server/server.js"], {
+    cwd: root,
+    env: { ...process.env, PORT: String(port), SAVES_DIR: saves },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+  let serverLog = "";
+  server.stdout.on("data", data => { serverLog += data.toString(); });
+  server.stderr.on("data", data => { serverLog += data.toString(); });
+  const clients = [];
+
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Сервер не запустился: ${serverLog}`)), 5000);
+      server.stdout.on("data", data => {
+        if (data.toString().includes("Сервер запущен")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      server.once("exit", code => {
+        clearTimeout(timer);
+        reject(new Error(`Сервер завершился: ${code}; ${serverLog}`));
+      });
+    });
+
+    const [hostA, guestA, hostB, guestB] = await Promise.all(
+      [0, 1, 2, 3].map(() => Client.connect(port))
+    );
+    clients.push(hostA, guestA, hostB, guestB);
+
+    const startRoom = async (host, guest, name) => {
+      host.send("createRoom", { name });
+      const created = await host.waitFor("roomCreated");
+      guest.send("joinRoom", { roomCode: created.roomCode, name: "Гость" });
+      await guest.waitFor("roomJoined");
+      host.send("setReady", { ready: true });
+      guest.send("setReady", { ready: true });
+      await host.waitFor("roomUpdate", message =>
+        message.players?.length === 2 && message.players.every(player => player.ready)
+      );
+      host.send("startGame");
+      await Promise.all([host.waitFor("gameStart"), guest.waitFor("gameStart")]);
+      await Promise.all([host.waitFor("turnChecksum"), guest.waitFor("turnChecksum")]);
+      return created.roomCode;
+    };
+
+    await startRoom(hostA, guestA, "Комната A");
+    await startRoom(hostB, guestB, "Комната B");
+    for (const client of clients) client.messages = [];
+
+    // Комната A: полный круг ходов (снова ход игрока 1).
+    hostA.send("gameAction", { action: { kind: "endTurn" } });
+    const a1 = await guestA.waitFor("gameAction", message =>
+      message.action?.kind === "endTurn" && message.action.next === 2
+    );
+    assert.equal(a1.action.next, 2);
+    guestA.send("gameAction", { action: { kind: "endTurn" } });
+    const a2 = await hostA.waitFor("gameAction", message =>
+      message.action?.kind === "endTurn" && message.action.next === 1
+    );
+    assert.equal(a2.action.next, 1);
+
+    // Комната B: только один ход, её мир не должен сдвинуться от действий A.
+    hostB.send("gameAction", { action: { kind: "endTurn" } });
+    const b1 = await guestB.waitFor("gameAction", message => message.action?.kind === "endTurn");
+    assert.equal(b1.action.next, 2);
+
+    // Проверяем суммы: внутри каждой комнаты хост и гость согласны,
+    // а состояния комнат A (ход 1, 2 круга) и B (ход 2, 1 круг) различаются.
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const lastChecksum = client => {
+      const list = client.messages.filter(message => message.type === "turnChecksum");
+      assert.ok(list.length > 0, "должен прийти turnChecksum");
+      return list[list.length - 1].checksum;
+    };
+    const hostAChecksum = lastChecksum(hostA);
+    const guestAChecksum = lastChecksum(guestA);
+    const hostBChecksum = lastChecksum(hostB);
+    const guestBChecksum = lastChecksum(guestB);
+    assert.equal(hostAChecksum, guestAChecksum);
+    assert.equal(hostBChecksum, guestBChecksum);
+    assert.notEqual(hostAChecksum, hostBChecksum);
+
+    // В комнате B не должно быть чужих действий из комнаты A.
+    const foreign = guestB.messages.filter(message =>
+      message.type === "gameAction" && message.action?.kind === "endTurn" && message.action.next === 1
+    );
+    assert.equal(foreign.length, 0);
+  } finally {
+    await Promise.all(clients.map(client => client.close().catch(() => {})));
+    if (server.exitCode === null) {
+      await new Promise(resolve => {
+        const timer = setTimeout(resolve, 3000);
+        server.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        server.kill();
+      });
+    }
+    await fs.rm(saves, { recursive: true, force: true });
+    if (serverLog.includes("Ошибка") || serverLog.includes("Необработанное")) {
+      throw new Error(serverLog);
+    }
+  }
+});

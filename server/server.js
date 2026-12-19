@@ -166,6 +166,70 @@ const httpServer = app.listen(PORT, () => {
 const wss = new WebSocketServer({ server: httpServer, maxPayload: 64 * 1024 });
 console.log("WebSocket готов");
 
+/**
+ * Контракты протокола и комнаты (JSDoc, без рантайм-проверок).
+ *
+ * @typedef {Object} Seat
+ * @property {number} id
+ * @property {"human"|"passive"|"bot"} kind
+ * @property {string|null} personality
+ * @property {number} team
+ * @property {string} color
+ * @property {boolean} [substitute]
+ *
+ * @typedef {Object} PlayerSlot
+ * @property {import("ws").WebSocket|null} ws
+ * @property {number} id
+ * @property {string} name
+ * @property {boolean} ready
+ * @property {boolean} [disconnected]
+ * @property {boolean} [hasState]
+ * @property {"voluntary"|"network"} [disconnectKind]
+ * @property {number} [returnDeadline]
+ * @property {NodeJS.Timeout|null} [disconnectTimer]
+ *
+ * @typedef {Object} Room
+ * @property {string} code
+ * @property {number} hostId
+ * @property {"lobby"|"game"} phase
+ * @property {boolean} resumeLobby
+ * @property {string} mapId
+ * @property {number} turn
+ * @property {PlayerSlot[]} players
+ * @property {Seat[]} [seats]
+ * @property {Object[]} guests
+ * @property {Object[]} spectators
+ * @property {Map<number, string>} seatTokens
+ * @property {Map<number, number>} returnAttempts
+ * @property {Set<number>} returnBlocked
+ * @property {Object<string, {ws: import("ws").WebSocket, name: string, deadline: number, timer: NodeJS.Timeout}>} returnPending
+ * @property {Object} mirror
+ * @property {Object} [saveData]
+ *
+ * @typedef {Object} SaveData
+ * @property {number} version
+ * @property {number} savedAt
+ * @property {number} hostId
+ * @property {string} mapId
+ * @property {number} turn
+ * @property {Object[]} players
+ * @property {Object} state
+ * @property {Object} relations
+ * @property {Object<string, string>} tokens  Личные токены мест
+ * @property {string} token                    Токен загрузки хозяином
+ *
+ * Основные клиентские сообщения: createRoom, joinRoom, resumeGame, rejoinRoom,
+ * leaveRoom, setReady, setMap, setLobbySeat, setLobbyTeam, setLobbyColor,
+ * setSeat, startGame, startResumeGame, acceptGuest, denyGuest, saveGame,
+ * gameAction, resyncRequest, reportElimination, seatDecision, approveReturn,
+ * denyReturn.
+ * Основные серверные: roomCreated, roomJoined, roomUpdate, roomMigrated,
+ * gameStart, fullState, gameAction, turnChecksum, relationsUpdate,
+ * opponentDisconnected, playerReturned, seatPassivated, seatDecisionRequest,
+ * returnRequest, returnPending, returnApproved, returnDenied, hostChanged,
+ * gameOver, gameGone, error.
+ */
+
 const rooms = new Map();
 const roomAliases = new Map();
 
@@ -223,6 +287,10 @@ function readSave(code) {
 }
 
 // ---------- Зеркало состояния ----------
+// ВАЖНО: state — один общий объект для всех комнат. Каждый обработчик обязан
+// выполнять связку loadMirror(room) → действия → saveMirror(room) СИНХРОННО,
+// без await/yield между loadMirror и saveMirror. Любая асинхронная вставка
+// перезапишет зеркало другой комнаты.
 
 function loadMirror(room) {
   const m = room.mirror;
@@ -790,7 +858,6 @@ function substituteSeatWithBot(room, code, playerId) {
     return;
   }
 
-  if (playerId === room.hostId) code = migrateRoom(room, code);
   broadcastToRoom(room, {
     type: "playerReplaced",
     playerId,

@@ -90,5 +90,67 @@ const a = sequence(), b = sequence();
 if (a === b) ok("checksum determinism");
 else fail("checksum nondeterministic: " + a + " vs " + b);
 
+// 4. i18n: паритет ru/en, отсутствие дублей и покрытие используемых ключей
+{
+  const i18nSource = fs.readFileSync(path.join(root, "public/js/i18n.js"), "utf8");
+  const ruStart = i18nSource.indexOf("  ru: {");
+  const enStart = i18nSource.indexOf("  en: {");
+  const blocks = {
+    ru: i18nSource.slice(ruStart, enStart),
+    en: i18nSource.slice(enStart)
+  };
+  const keyRe = /^\s{4,}([A-Za-z0-9_]+):/gm;
+  const sets = {};
+  for (const [lang, block] of Object.entries(blocks)) {
+    const keys = [...block.matchAll(keyRe)].map(m => m[1]);
+    const dupes = [...new Set(keys.filter((k, i) => keys.indexOf(k) !== i))];
+    if (dupes.length) fail(`i18n ${lang}: дубли ключей: ${dupes.join(", ")}`);
+    else ok(`i18n ${lang}: без дублей`);
+    sets[lang] = new Set(keys);
+  }
+  const onlyRu = [...sets.ru].filter(k => !sets.en.has(k));
+  const onlyEn = [...sets.en].filter(k => !sets.ru.has(k));
+  if (onlyRu.length || onlyEn.length) {
+    fail(`i18n: паритет нарушен; только ru: [${onlyRu.join(", ")}], только en: [${onlyEn.join(", ")}]`);
+  } else {
+    ok("i18n: паритет ru/en");
+  }
+
+  const used = new Set();
+  for (const f of fs.readdirSync(path.join(root, "public/js")).filter(x => x.endsWith(".js"))) {
+    const src = fs.readFileSync(path.join(root, "public/js", f), "utf8");
+    for (const m of src.matchAll(/\bt\(\s*["']([^"']+)["']\s*\)/g)) used.add(m[1]);
+  }
+  const mapsSrc = fs.readFileSync(path.join(root, "public/js/maps.js"), "utf8");
+  for (const m of mapsSrc.matchAll(/nameKey:\s*"([^"]+)"/g)) used.add(m[1]);
+  const missingRu = [...used].filter(k => !sets.ru.has(k));
+  const missingEn = [...used].filter(k => !sets.en.has(k));
+  if (missingRu.length || missingEn.length) {
+    fail(`i18n: нет ключей; ru: [${missingRu.join(", ")}], en: [${missingEn.join(", ")}]`);
+  } else {
+    ok(`i18n: все используемые ключи на месте (${used.size})`);
+  }
+}
+
+// 5. Ловушка N1: async-предикат в playwright waitForFunction всегда truthy
+{
+  const testDir = path.join(root, "server/test");
+  const bad = [];
+  const walk = dir => {
+    if (!fs.existsSync(dir)) return;
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(mjs|js)$/.test(entry.name)) {
+        const src = fs.readFileSync(full, "utf8");
+        if (/waitForFunction\s*\(\s*async\b/.test(src)) bad.push(path.relative(root, full));
+      }
+    }
+  };
+  walk(testDir);
+  if (bad.length) fail(`waitForFunction(async ...) запрещён: ${bad.join(", ")}`);
+  else ok("тесты: нет waitForFunction(async ...)");
+}
+
 console.log(failures ? "\n" + failures + " FAIL(s)" : "\nALL PASS");
 process.exit(failures ? 1 : 0);

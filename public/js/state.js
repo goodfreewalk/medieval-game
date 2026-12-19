@@ -7,6 +7,36 @@ import { getMapById, parseMap } from "./maps.js";
 // размер canvas больше не влияет на игровую математику.
 export const WORLD_TILE = 64;
 
+/**
+ * Общее состояние партии (на сервере — зеркало одной активной комнаты).
+ * @typedef {Object} GameState
+ * @property {HTMLCanvasElement|null} canvas
+ * @property {CanvasRenderingContext2D|null} ctx
+ * @property {number} viewW
+ * @property {number} viewH
+ * @property {number} dpr
+ * @property {number} panX
+ * @property {number} panY
+ * @property {number} zoom
+ * @property {number} tileSize
+ * @property {number[][]|null} map
+ * @property {Object[]} units
+ * @property {number} currentPlayer
+ * @property {{x:number,y:number}|null} selectedTile
+ * @property {Object|null} selectedUnit
+ * @property {Map<string,number>} reachableTiles
+ * @property {Map<string,number>} attackableTiles
+ * @property {Map<string,number>} owners
+ * @property {Object<number,{gold:number}>} players
+ * @property {Object<number,number>} teams
+ * @property {Object<number,string|null>} playerColors
+ * @property {Set<number>} eliminated
+ * @property {Object<number,"human"|"passive"|"bot">} seatKinds
+ * @property {Object} relations
+ * @property {boolean} gameOver
+ * @property {number|null} winner
+ */
+
 export const state = {
   canvas: null,
   ctx: null,

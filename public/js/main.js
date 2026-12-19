@@ -697,18 +697,6 @@ function showGameOver(reason, keepActive = false) {
   }
 }
 
-// --- Обработка выхода соперника ---
-
-function handleOpponentLeft() {
-  if (state.gameOver) {
-    return;
-  }
-
-  state.gameOver = true;
-  state.winner = getMyPlayerId();
-  showGameOver(t("opponentLeft"));
-}
-
 // --- Обработка потери соединения ---
 
 function handleConnectionLost() {
@@ -1465,8 +1453,6 @@ onNetworkMessage((message) => {
       state.currentPlayer === action.next
     ) return;
     runAction(action);
-  } else if (message.type === "opponentLeft") {
-    handleOpponentLeft();
   } else if (message.type === "connectionLost") {
     handleConnectionLost();
   } else if (message.type === "reconnecting") {
@@ -1486,9 +1472,6 @@ onNetworkMessage((message) => {
     }
   } else if (message.type === "opponentDisconnected") {
     startDisconnectWait(message.playerId, message.waitUntil);
-  } else if (message.type === "opponentReconnected") {
-    clearDisconnectWait(message.playerId);
-    setNetStatus("");
   } else if (message.type === "hostChanged") {
     clearDisconnectWait(message.previousHostId);
     if (Array.isArray(message.seats)) {
