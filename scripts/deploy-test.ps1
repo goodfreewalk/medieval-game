@@ -1,13 +1,11 @@
-﻿# Ручной деплой ТОЛЬКО тестового контура (:8081) — git-only по QWEN.md «Git-транспорт изменений».
-# Сервер: root@193.124.112.208 (доступ по SSH-ключу). Только git + pm2 restart, без правок файлов на сервере.
-$Vps = "root@193.124.112.208"
-$Dir = "/opt/medieval-game-test"
-$Branch = "test"
-$Pm2 = "game-test"
+﻿# Deploy TEST contour v1 (server 7100, port 8091). See C:\AI\general\7100.md
+# Runs on the main PC. The actual work happens in the SYSTEM task 7100-deploy-v1:
+# git fetch/checkout test/merge --ff-only + pm2 restart game-test.
+$ErrorActionPreference = 'Stop'
 
-$dirty = ssh $Vps "cd $Dir && git status --porcelain"
-if ($dirty) { throw "Серверный репозиторий грязный: деплой запрещён" }
-$br = ssh $Vps "cd $Dir && git rev-parse --abbrev-ref HEAD"
-if ($br.Trim() -ne $Branch) { throw "На сервере ветка $br, ожидалась $Branch" }
-ssh $Vps "cd $Dir && git fetch origin && git merge --ff-only origin/$Branch && pm2 restart $Pm2"
-exit $LASTEXITCODE
+$Key   = 'C:\AI\general\ssh\7100_ed25519'
+$Proxy = 'ssh -o BatchMode=yes -o StrictHostKeyChecking=no -W %h:%p root@193.124.112.208'
+
+ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o ProxyCommand="$Proxy" -p 2223 -i $Key COMP@127.0.0.1 "schtasks /Run /TN 7100-deploy-v1"
+if ($LASTEXITCODE -ne 0) { throw 'deploy trigger failed' }
+Write-Host 'triggered 7100-deploy-v1'
