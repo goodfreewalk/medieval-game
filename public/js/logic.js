@@ -314,8 +314,14 @@ export function applyAttack(attackerId, targetId) {
   };
 }
 
+function isInsideMap(x, y) {
+  const size = state.map?.length || 0;
+  return Number.isInteger(x) && Number.isInteger(y) &&
+    x >= 0 && y >= 0 && x < size && y < size;
+}
+
 export function applyRecruit(type, x, y) {
-  if (!UNIT_TYPES[type]) {
+  if (!UNIT_TYPES[type] || !isInsideMap(x, y)) {
     return { success: false };
   }
 
@@ -363,6 +369,10 @@ export function applyRecruit(type, x, y) {
 }
 
 export function applySendGold(targetPlayer, x, y, amount = 10) {
+  if (!isInsideMap(x, y)) {
+    return { success: false };
+  }
+
   const sender = state.currentPlayer;
   const terrain = getTerrainAt(x, y);
 

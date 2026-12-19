@@ -190,6 +190,32 @@ async function startTwoPlayerGame() {
   return { host, guest, code };
 }
 
+async function startThreePlayerGame() {
+  const host = await openPlayer("Хост");
+  const second = await openPlayer("Второй");
+  const third = await openPlayer("Третий");
+  const code = await createRoom(host.page);
+  await host.page.selectOption("#mapSelect", "corners");
+  await host.page.waitForTimeout(200);
+  await joinRoom(second.page, code);
+  await joinRoom(third.page, code);
+  await host.page.click("#readyBtn");
+  await second.page.click("#readyBtn");
+  await third.page.click("#readyBtn");
+  await host.page.waitForFunction(
+    () => !document.getElementById("startBtn").disabled,
+    null,
+    { timeout: 8000 }
+  );
+  await host.page.click("#startBtn");
+  await Promise.all([
+    waitGame(host.page),
+    waitGame(second.page),
+    waitGame(third.page)
+  ]);
+  return { host, second, third, code };
+}
+
 async function queueState(page) {
   return page.evaluate(() => {
     const segments = [...document.querySelectorAll("#turnQueue .turnQueueSeg")];
@@ -329,6 +355,12 @@ test("добровольный выход: возврат по карточке 
       return cards[`active:${code}`] || null;
     }, code);
     assert.ok(card && card.returnUntil, "карточка возврата должна сохраниться");
+
+    // Перезагрузка после добровольного выхода не возвращает в партию сама.
+    await guest.page.reload({ waitUntil: "domcontentloaded" });
+    await guest.page.waitForTimeout(300);
+    assert.equal(await guest.page.isVisible("#menuScreen"), true);
+    assert.equal(await guest.page.isVisible("#gameScreen"), false);
 
     await clickResumeCard(guest.page, code, "active");
     await waitGame(guest.page);
@@ -534,6 +566,62 @@ test("сохранённое место занимается по личному
   }
 });
 
+test("захват чужого здания в конце хода ухудшает отношения", { timeout: 120000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+
+  try {
+    await saveGame(host.page, code);
+    await guest.context.close();
+    await host.page.close();
+
+    const file = path.join(savesDir, `${code}.json`);
+    const save = JSON.parse(await fs.readFile(file, "utf8"));
+    const ownerOf = key => {
+      const pair = save.state.owners.find(([k]) => k === key);
+      return pair ? pair[1] : 0;
+    };
+    let target = null;
+    for (let y = 0; y < save.state.map.length && !target; y++) {
+      for (let x = 0; x < save.state.map[y].length; x++) {
+        const terrain = save.state.map[y][x];
+        if ((terrain === 5 || terrain === 6) && ownerOf(`${x},${y}`) === 2) {
+          target = { x, y };
+          break;
+        }
+      }
+    }
+    assert.ok(target, "у игрока 2 должно быть здание");
+    const maxId = Math.max(0, ...save.state.units.map(unit => unit.id));
+    save.state.units.push({
+      id: maxId + 1, type: "militia", owner: 1,
+      x: target.x, y: target.y, hp: 100,
+      hasAttacked: false, movementLeft: 3
+    });
+    save.state.currentPlayer = 1;
+    save.turn = 1;
+    await fs.writeFile(file, JSON.stringify(save));
+
+    const hostPage = await openPage(host.context);
+    await hostPage.page.fill("#nickname", "Хост");
+    await clickResumeCard(hostPage.page, code);
+    await waitLobby(hostPage.page);
+    await hostPage.page.click("#startBtn");
+    await waitGame(hostPage.page);
+
+    await hostPage.page.click("#endTurn");
+    await hostPage.page.waitForFunction(async () => {
+      const s = await import("/js/state.js");
+      return s.state.relations?.[2]?.[1] === -20;
+    }, null, { timeout: 8000 });
+
+    await assertNoPageErrors([
+      { page: hostPage.page, errors: hostPage.errors }
+    ]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
 test("старое сохранение без личных токенов загружается хостом", { timeout: 120000 }, async () => {
   const { host, guest, code } = await startTwoPlayerGame();
 
@@ -630,45 +718,57 @@ test("потеря второго игрока: пассив, затем выб�
   }
 });
 
-test("потеря хоста: комната переезжает, гость продолжает игру", { timeout: 90000 }, async () => {
-  const { host, guest, code } = await startTwoPlayerGame();
+test("потеря хоста в партии 1×1: оставшийся игрок получает победу", { timeout: 90000 }, async () => {
+  const { host, guest } = await startTwoPlayerGame();
 
   try {
     await host.page.close();
     await guest.page.waitForFunction(
+      () => !document.getElementById("gameOverOverlay").classList.contains("hidden"),
+      null,
+      { timeout: 10000 }
+    );
+    const text = await guest.page.textContent("#gameOverReason");
+    assert.match(text, /Победа/i);
+    await assertNoPageErrors([guest]);
+  } finally {
+    await closePlayers(host, guest);
+  }
+});
+
+test("потеря хоста 3 игроками: комната переезжает, новый хозяин сохраняет", { timeout: 90000 }, async () => {
+  const { host, second, third, code } = await startThreePlayerGame();
+
+  try {
+    await host.page.close();
+    await second.page.waitForFunction(
       () => /Новый хозяин/i.test(document.getElementById("netStatus").textContent),
       null,
       { timeout: 10000 }
     );
-    await guest.page.waitForFunction(code => {
+    await second.page.waitForFunction(code => {
       const session = JSON.parse(sessionStorage.getItem("gameSession") || "{}");
       return session.roomCode && session.roomCode !== code;
     }, code, { timeout: 8000 });
 
-    assert.equal(await guest.page.isVisible("#gameScreen"), true);
-    const newCode = await guest.page.evaluate(() =>
+    assert.equal(await second.page.isVisible("#gameScreen"), true);
+    const newCode = await second.page.evaluate(() =>
       JSON.parse(sessionStorage.getItem("gameSession") || "{}").roomCode
     );
-    await guest.page.waitForFunction(
+    await second.page.waitForFunction(
       () => getComputedStyle(document.getElementById("saveGameBtn")).display !== "none",
       null,
       { timeout: 8000 }
     );
-    await guest.page.click("#saveGameBtn");
-    await guest.page.waitForFunction(code => {
+    await second.page.click("#saveGameBtn");
+    await second.page.waitForFunction(code => {
       const cards = JSON.parse(localStorage.getItem("resumeCards") || "{}");
       return Object.values(cards).some(card => card.type === "saved" && card.code === code);
     }, newCode, { timeout: 8000 });
 
-    // Новый хозяин может загрузить сохранение под новым кодом.
-    await leaveGame(guest.page);
-    await clickResumeCard(guest.page, newCode);
-    await waitLobby(guest.page);
-    await guest.page.click("#startBtn");
-    await waitGame(guest.page);
-    await assertNoPageErrors([guest]);
+    await assertNoPageErrors([second, third]);
   } finally {
-    await closePlayers(host, guest);
+    await closePlayers(host, second, third);
   }
 });
 
@@ -688,6 +788,30 @@ test("наблюдатель входит в идущую игру только 
     await assertNoPageErrors([host, guest, spectator]);
   } finally {
     await closePlayers(host, guest, spectator);
+  }
+});
+
+test("неподтверждённый гость не получает состояние по resyncRequest", { timeout: 90000 }, async () => {
+  const { host, guest, code } = await startTwoPlayerGame();
+  const waiting = await openPlayer("Ожидающий");
+
+  try {
+    await waiting.page.fill("#roomCodeInput", code);
+    await waiting.page.click("#joinRoomBtn");
+    await waiting.page.waitForTimeout(400);
+    assert.equal(await waiting.page.isVisible("#gameScreen"), false);
+    assert.equal(await waiting.page.isVisible("#menuScreen"), true);
+
+    await waiting.page.evaluate(async () => {
+      const network = await import("/js/network.js");
+      network.sendMessage({ type: "resyncRequest", local: "probe" });
+    });
+    await waiting.page.waitForTimeout(500);
+    assert.equal(await waiting.page.isVisible("#gameScreen"), false);
+
+    await assertNoPageErrors([host, guest, waiting]);
+  } finally {
+    await closePlayers(host, guest, waiting);
   }
 });
 

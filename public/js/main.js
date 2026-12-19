@@ -774,6 +774,9 @@ function leaveGame() {
   }
 
   sendMessage({ type: "leaveRoom" });
+  // Добровольный выход не должен автоматически возвращать в партию после
+  // перезагрузки: сессия очищается, а карточка возврата хранит seatToken.
+  clearGameSession();
 
   stopTurnTimer();
   hideInfo();
@@ -1606,6 +1609,8 @@ onNetworkMessage((message) => {
     });
     setNetStatus(t("gameSaved"));
     setTimeout(() => setNetStatus(""), 2500);
+  } else if (message.type === "relationsUpdate") {
+    state.relations = message.relations || {};
   } else if (message.type === "guestRequest") {
     addGuestRequest(message);
   } else if (message.type === "playerReturned") {
@@ -1628,6 +1633,7 @@ onNetworkMessage((message) => {
       showGameOver();
     }
   } else if (message.type === "fullState") {
+    const preserveCamera = !!state.map && state.viewW > 0;
     if (message.roomCode && Number.isInteger(message.playerId)) {
       restorePlayerIdentity(message.roomCode, message.playerId);
     }
@@ -1651,7 +1657,7 @@ onNetworkMessage((message) => {
     state.canvas = canvas;
     state.ctx = ctx;
 
-    initCamera();
+    if (!preserveCamera) initCamera();
 
     setNetStatus("");
     refreshGame();

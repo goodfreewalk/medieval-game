@@ -112,11 +112,16 @@ function consumeEntryRate(ip) {
 }
 
 function getClientIp(req) {
-  if (process.env.TRUST_PROXY === "1") {
+  const remote = req.socket.remoteAddress || "unknown";
+  const loopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+  // За SSH-туннелем/локальным nginx все соединения приходят с loopback,
+  // поэтому реальный IP берём из X-Forwarded-For. Снаружи заголовку не верим,
+  // если явно не включён TRUST_PROXY=1.
+  if (process.env.TRUST_PROXY === "1" || loopback) {
     const forwarded = req.headers["x-forwarded-for"];
     if (forwarded) return String(forwarded).split(",")[0].trim().slice(0, 64);
   }
-  return req.socket.remoteAddress || "unknown";
+  return remote;
 }
 
 // Вместимость текущей карты комнаты (максимум мест)
@@ -386,7 +391,9 @@ function applyActionWithRelations(room, action, meId) {
       atkInfo = { attacker: a.owner, defender: d.owner, damage: dmg, killed: dmg >= d.hp };
     }
   }
-  if (action.kind === "move" || action.kind === "attack") {
+  // Захват зданий происходит в endTurn (logic.js: captureTile), поэтому
+  // снимок владельцев нужен и для хода, и для перемещения, и для атаки.
+  if (action.kind === "move" || action.kind === "attack" || action.kind === "endTurn") {
     before = snapshotBuildingOwners();
   }
 
@@ -1103,13 +1110,20 @@ function handleHostLoss(room) {
     room.turn = nextSeat(room, oldHostId);
   }
 
-  // Убираем юнитов и здания хозяина, но не объявляем победу: комната
-  // продолжает жить под управлением нового хозяина.
+  // Убираем юнитов и здания хозяина. Если после этого остался один живой
+  // игрок (например, партия 1×1) — это естественная победа, не подавляем её.
+  // Если живых больше одного — комната продолжает жить под новым хозяином.
+  let naturalGameOver = false;
+  let naturalWinner = null;
   if (room.mirror) {
     loadMirror(room);
     eliminatePlayer(oldHostId, room.turn);
-    state.gameOver = false;
-    state.winner = null;
+    naturalGameOver = !!state.gameOver;
+    naturalWinner = state.winner;
+    if (!naturalGameOver) {
+      state.gameOver = false;
+      state.winner = null;
+    }
     delete state.seatKinds[oldHostId];
     state.seatKinds[newHost.id] = "human";
     saveMirror(room);
@@ -1117,6 +1131,24 @@ function handleHostLoss(room) {
   }
 
   room.hostId = newHost.id;
+
+  if (naturalGameOver) {
+    room.mirror.winner = naturalWinner || newHost.id;
+    broadcastToRoom(room, {
+      type: "hostChanged",
+      hostId: newHost.id,
+      hostName: newHost.name,
+      previousHostId: oldHostId,
+      roomCode: room.code,
+      seats: room.seats.slice()
+    });
+    broadcastGameOver(room);
+    console.log(
+      `Хозяин ${oldHostId} не вернулся; победитель ${room.mirror.winner}, комната ${oldCode} завершена`
+    );
+    return;
+  }
+
   const newCode = migrateRoom(room, oldCode);
   broadcastToRoom(room, {
     type: "hostChanged",
@@ -1795,12 +1827,18 @@ wss.on("connection", (ws, req) => {
       const room = getRoom(ws);
       if (!room || room.phase !== "lobby" || ws.playerId !== room.hostId) return;
       if (room.resumeLobby || room.saveData) return;
+      const previousMapId = room.mapId;
       room.mapId = String(message.mapId || "classic").slice(0, 32);
 
-      // Смена карты на меньшую вместимость: срезаем лишние места
+      // Смена карты на меньшую вместимость: срезаем лишние места,
+      // но не выводим наблюдателей за лимит MAX_SPECTATORS.
       const maxSeats = mapMaxSeats(room);
-      room.lobbyBots = room.lobbyBots.filter(b => b.id <= maxSeats);
       const excess = room.players.filter(p => p.id !== room.hostId && p.id > maxSeats);
+      if ((room.spectators || []).length + excess.length > MAX_SPECTATORS) {
+        room.mapId = previousMapId;
+        return;
+      }
+      room.lobbyBots = room.lobbyBots.filter(b => b.id <= maxSeats);
       for (const p of excess) {
         const spectatorId = room.nextSpectatorId++;
         room.spectators.push({ ws: p.ws, id: spectatorId, name: p.name });
@@ -2254,6 +2292,8 @@ wss.on("connection", (ws, req) => {
 
     // ---------- Запрос ресинка из зеркала (несовпадение контрольной суммы) ----------
     if (message.type === "resyncRequest") {
+      // Только подтверждённые участники (игрок или наблюдатель), не guest.
+      if (ws.playerId === null && ws.spectatorId === null) return;
       const room = getRoom(ws);
       if (!room || room.phase !== "game" || !room.mirror) return;
 
@@ -2274,6 +2314,7 @@ wss.on("connection", (ws, req) => {
 
     // ---------- Боевое устранение (с серверной валидацией) ----------
     if (message.type === "reportElimination") {
+      if (ws.playerId === null) return;
       const room = getRoom(ws);
       if (!room || room.phase !== "game") return;
       const playerId = message.playerId;

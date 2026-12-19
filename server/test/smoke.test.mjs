@@ -9,7 +9,7 @@ import { spawn } from "node:child_process";
 import WebSocket from "ws";
 import { BUILD } from "../../public/js/build.js";
 import { initGame, getPlayerGold } from "../../public/js/state.js";
-import { applyEndTurn } from "../../public/js/logic.js";
+import { applyEndTurn, applyRecruit, applySendGold } from "../../public/js/logic.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -334,4 +334,13 @@ test("доход начисляется в начале собственного
   applyEndTurn();
   assert.equal(getPlayerGold(1), 56);
   assert.equal(getPlayerGold(2), 48);
+});
+
+test("действия вне карты возвращают отказ, а не бросают TypeError", () => {
+  initGame(null, null, { mapId: "classic", seats: [1, 2] });
+  assert.deepEqual(applyRecruit("militia", 0, 999), { success: false });
+  assert.deepEqual(applyRecruit("militia", -1, 0), { success: false });
+  assert.deepEqual(applySendGold(2, 0, 999, 10), { success: false });
+  assert.deepEqual(applySendGold(2, 0, -5, 10), { success: false });
+  assert.deepEqual(applySendGold(2, 0.5, 0, 10), { success: false });
 });

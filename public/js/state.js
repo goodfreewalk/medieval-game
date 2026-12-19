@@ -124,7 +124,7 @@ export function initGame(canvas, ctx, options = {}) {
 }
 
 export function getTerrainAt(x, y) {
-  return state.map[y][x];
+  return state.map?.[y]?.[x];
 }
 
 export function getTileOwner(x, y) {

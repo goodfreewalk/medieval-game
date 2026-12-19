@@ -838,13 +838,8 @@ export function initLobby(callbacks) {
   });
 
   renderResumeCards();
-  // Обновляем обратный отсчёт карточек возврата.
-  setInterval(() => {
-    const cards = readResumeCards();
-    if (Object.values(cards).some(card => card.type === "active" && card.returnUntil)) {
-      renderResumeCards();
-    }
-  }, 1000);
+  // Обновляем карточки (включая обратный отсчёт возврата) только пока
+  // открыто меню — во время игры localStorage не трогаем.
   setInterval(() => {
     if (!el("menuScreen").classList.contains("hidden")) renderResumeCards();
   }, 1000);
